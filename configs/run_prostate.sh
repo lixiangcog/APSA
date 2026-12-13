@@ -10,7 +10,8 @@ OUTPUT_ROOT="${OUTPUT_ROOT:-${REPO_ROOT}/outputs/prostate}"
 CLIP_PRIOR_ROOT="${CLIP_PRIOR_ROOT:-${BASE_ROOT}/data/MRI_prostate/clip_priors}"
 GPU="${GPU:-0}"
 DOMAINS="${DOMAINS:-BMC I2CVB UCL BIDMC HK}"
-EXP_NAME="${EXP_NAME:-apsa_paper}"
+# Keep public runs separate from the full Table 3 configuration.
+EXP_NAME="${EXP_NAME:-apsa_no_rank64}"
 
 for path in "${BASE_ROOT}" "${CLIP_PRIOR_ROOT}"; do
   [[ -d "${path}" ]] || { echo "Missing required directory: ${path}" >&2; exit 2; }
@@ -34,9 +35,8 @@ BASE_ARGS=(
   --override_batch_size 16
   --override_optim_steps 3
   --reset_mode from_target
-  --use_vida --vida_rank 64 --vida_hka_hidden 128
-  --train_prompt --train_data_adaptor --train_vida
-  --lr_prompt 1e-3 --lr_data 1e-3 --lr_vida 1e-4 --lr_bn 1e-2
+  --train_prompt --train_data_adaptor
+  --lr_prompt 1e-3 --lr_data 1e-3 --lr_bn 1e-2
   --clip_guided --require_clip_prior
   --clip_prior_root "${CLIP_PRIOR_ROOT}"
   --clip_prior_kind ellip --clip_ellip_sym

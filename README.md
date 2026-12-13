@@ -41,14 +41,19 @@ This repository includes the APSA implementations, configurations and launch
 scripts for all three tasks. It excludes datasets, model weights and
 patient-specific maps.
 
-Reproducing the reported results requires the external dependencies,
-datasets, source-model checkpoints and task-specific evaluation procedures
-described below.
+All benchmark scores in Tables 1–4 require external code, data, reference
+masks and source checkpoints. The table below lists the resources for each task.
+
+**Prostate MRI (Table 3).** The public runner updates normalization parameters,
+feature prompts and the data adapter. The full APSA configuration used for
+Table 3 also updated a rank-64 adapter with its own optimizer group. The
+public runner omits that component, so it cannot reproduce the full Table 3
+experiment.
 
 | Manuscript | APSA entry point | Resources and evaluation steps |
 | --- | --- | --- |
 | Tables 1–2 · Cardiac MRI | [Cardiac runner](configs/run_cardiac.sh) | Use A3-TTA, preprocessed M&Ms slices and the domain A checkpoint. Evaluate ASSD on the nominal 1 mm grid. |
-| Table 3 · Prostate MRI | [Prostate runner](configs/run_prostate.sh) | Use an APSA-compatible PASS checkout, the RUNMC checkpoint and five target sites. Run the [map generator](apsa/prostate/generate_biomedclip_priors.py) with BiomedCLIP and set `CLIP_PRIOR_ROOT`. Evaluate HD95 separately on selected masks using each scan’s native voxel spacing. |
+| Table 3 · Prostate MRI | [Reduced prostate runner](configs/run_prostate.sh) | Use an APSA-compatible PASS checkout, the RUNMC checkpoint and five target sites. Run the [map generator](apsa/prostate/generate_biomedclip_priors.py) with BiomedCLIP and set `CLIP_PRIOR_ROOT`. Evaluate HD95 separately on selected masks using each scan’s native voxel spacing. |
 | Table 4 · Fundus | [Fundus runner](configs/run_fundus.sh) | Use VPTTA’s OPTIC environment, optic-disc crops, ordered target lists and the five corresponding source checkpoints. |
 
 The task sections below describe the interfaces, input formats and commands.
@@ -65,14 +70,15 @@ Gains are percentage points over source-only inference.
 | Task | Source only | Comparator | APSA | Gain | Reference |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Cardiac M&Ms | 69.72 | A3-TTA 79.23 | **80.37** | +10.65 | Table 1 |
-| Multi-site prostate MRI | 72.36 | PASS 77.14 | **80.37** | +8.01 | Table 3 |
+| Multi-site prostate MRI (full model) | 72.36 | PASS 77.14 | **80.37** | +8.01 | Table 3 |
 | Fundus optic disc and cup | 66.06 | VPTTA 71.93 | **74.48** | +8.42 | Table 4 |
 
 - **Cardiac** — Average LV, MYO and RV within each slice, then pool all 4,091
   slices. APSA reports DSC 80.37 ± 15.53% and ASSD 2.85 ± 1.79 nominal mm
   (Tables 1–2). The ASSD protocol uses a 1 mm grid and a 10 mm cap.
-- **Prostate** — Weight the five site means equally. With each method's native
-  post-processing, APSA reports DSC 80.37 ± 4.13% and HD95 8.35 ± 1.30 mm.
+- **Prostate** — The full model with the rank-64 adapter achieved DSC
+  80.37 ± 4.13% and HD95 8.35 ± 1.30 mm with native post-processing and equal
+  weighting of the five sites. These scores apply only to the full model.
   Table 3 uses native voxel spacing. Table 5 reports voxel-grid distances.
 - **Fundus** — Average optic disc (OD) and cup (OC) DSC per image, then images
   within each source run, then the five source means equally. APSA reports
@@ -130,12 +136,16 @@ Table 2, with 10 mm for one empty mask and zero for two empty masks.
 
 ## Prostate MRI
 
+The [public variant](#reproducibility) uses the experiment name
+`apsa_no_rank64` by default. Use a fresh output directory to keep its
+predictions and metrics separate from full-model runs.
+
 Use an APSA-compatible checkout of [PASS](https://github.com/EndoluminalSurgicalVision-IMR/PASS)
 with the RUNMC source model (2D U-Net with a ResNet-34 encoder), site lists and paths configured in
-`scripts/tta_configs.py`. The runner imports the prompt and EMA model from
-`models.PromptTTA.ours_ema` and the adapter from
-`test_time_training_online.base_tta`. Check that your checkout provides these
-interfaces. Data sources include [NCI-ISBI 2013](https://www.cancerimagingarchive.net/analysis-result/isbi-mr-prostate-2013/),
+`scripts/tta_configs.py`. The runner uses PASS's
+`test_time_training_online.base_tta.BaseAdapter` for model and optimizer setup.
+Check that the checkout supports the prompt, data adapter and EMA teacher
+used by the runner. Data sources include [NCI-ISBI 2013](https://www.cancerimagingarchive.net/analysis-result/isbi-mr-prostate-2013/),
 [I2CVB](https://i2cvb.github.io/) and [PROMISE12](https://promise12.grand-challenge.org/Details/).
 
 ### Prepare localization maps offline
@@ -175,8 +185,9 @@ volume with batches of 16 slices. Missing or incompatible maps stop the run.
 
 Use the selected `pred_final` masks for evaluation. The launcher saves local
 prediction archives containing reference masks as well. Keep these files private.
-For Table 3, evaluate HD95 with the native spacing for each case. The upstream
-PASS `HD_final` field alone does not establish a physical distance in mm.
+To use the Table 3 distance protocol, evaluate HD95 separately with each
+case’s native voxel spacing. The upstream PASS `HD_final` field alone does
+not establish a physical distance in mm.
 
 ## Fundus segmentation
 

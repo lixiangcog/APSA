@@ -1,29 +1,20 @@
 """APSA for continual prostate MRI segmentation using an APSA-compatible PASS checkout."""
-import os
-from utils.init import init_random_and_cudnn, Recorder
-from time import time
-from torch.utils.tensorboard import SummaryWriter
-# from tensorboardX import SummaryWriter
-from utils.file_utils import *
+
 import argparse
-from test_time_training_online.base_tta import BaseAdapter
-import torch
-import numpy as np
-import torch.nn as nn
-import torch.nn.functional as F
+import os
+import time
 from typing import Optional, Tuple
+
+import numpy as np
+import pandas as pd
 import scipy.ndimage as ndi
-# from batchgenerators.utilities.file_and_folder_operations import *
-from models import *
-from utils.metrics.dice import  get_dice_assd_hd, get_dice_threshold
-from utils.tools import AverageMeter, save_np2nii, save_tensor2nii
-from utils.metrics.dice import get_hard_dice
-from datasets.utils.normalize import normalize_image
+import torch
 import torch.nn.functional as F
-import models.moment_tta.losses as moment_tta_losses
-from models.moment_tta.bounds import *
-from loss_functions.bn_loss import bn_loss
-from models.PromptTTA.ours_ema import *
+
+from test_time_training_online.base_tta import BaseAdapter
+from utils.metrics.dice import get_dice_assd_hd
+from utils.tools import AverageMeter
+
 
 def _keep_largest_connected_component(x: np.ndarray, min_size: int = 0) -> np.ndarray:
     """
@@ -129,12 +120,10 @@ def _keep_connected_component_by_prior(
     if best_k is None or float(best_score) < float(min_score):
         return _keep_largest_connected_component(arr, min_size=min_size)
     return (lab == int(best_k)).astype(np.uint8)
-import pandas as pd
-import time as time_module
 
 
 def entropy_loss_sigmoid(logits: torch.Tensor) -> torch.Tensor:
-    # Repo's original entropy implementation (used by prior PASS runs here).
+    # Match the PASS reduction over the highest class probability.
     p = torch.sigmoid(logits).max(dim=1)[0]
     y1 = -1.0 * torch.sum(p * torch.log(p + 1e-6), dim=0)
     return torch.mean(y1)
@@ -257,18 +246,6 @@ def _argmax_2d_xy(t_hw: torch.Tensor) -> Tuple[float, float]:
     y = float(idx // w)
     x = float(idx % w)
     return x, y
-
-
-def _centroid_xy_from_mask(mask_hw: torch.Tensor) -> Optional[Tuple[float, float]]:
-    """Centroid (x,y) for a 2D binary mask tensor; returns None if empty."""
-    m = (mask_hw > 0).to(dtype=torch.float32)
-    s = float(m.sum().item())
-    if s <= 1e-6:
-        return None
-    ys, xs = torch.where(m > 0)
-    if ys.numel() == 0:
-        return None
-    return float(xs.to(dtype=torch.float32).mean().item()), float(ys.to(dtype=torch.float32).mean().item())
 
 
 def _centroid_xy_from_logits_3d(logits_zyx: torch.Tensor, thr: float = 0.5) -> Optional[Tuple[float, float]]:
@@ -399,7 +376,7 @@ def load_case_clip_prior(
       - torch.Tensor [H, W] in [0, 1]
       - optional slice_idx (int) if present in the npz
 
-    The paper protocol loads the patient-specific CLIP map and derives the
+    The launcher loads the patient-specific CLIP map and derives the
     ellipse online. Other modes retain support for legacy archive names.
     """
     import numpy as np
@@ -1545,7 +1522,7 @@ class Outer_Adapter(BaseAdapter):
                         clip_loc_lambda *= (qf + (1.0 - qf) * qv)
                     all_loss = all_loss + clip_loc_lambda * (mass_out - mass_in)
 
-                # ViDA/CLIP paper-style: entropy + soft prior BCE (soft target).
+                # Use the spatial prior as a soft target for the BCE term.
                 if getattr(self.args, "clip_guided", False) and w_batch is not None and float(getattr(self.args, "clip_bce_lambda", 0.0)) > 0:
                     loss_bce = bce_with_logits_weighted(
                         logits=output,
@@ -2060,13 +2037,13 @@ class Outer_Adapter(BaseAdapter):
                         clip_prior_slice_idx = None
 
                 ##################### perform tta per case ################
-                start = time()
+                start = time.time()
                 pred_aggregated, pred_aggregated_final = self.do_prostate_seg_tta_per_case(
                     data.unsqueeze(1).repeat(1, 3, 1, 1),
                     clip_prior_hw=clip_prior_hw,
                     clip_prior_slice_idx=clip_prior_slice_idx if getattr(self.args, "clip_guided", False) else None,
                 )
-                end = time()
+                end = time.time()
                 case_name_all.append(case_name[0])
                 self.logger.info('  Case {}  TTA time:{}'.format(case_name[0], end-start))
                 ########### compute the tta-pred metrics ##################
@@ -2165,8 +2142,8 @@ class Outer_Adapter(BaseAdapter):
             self.logger.info(
                 " Test Avg- dice_final:{:.4f}+{:.4f} hd_final:{:.4f}+{:.4f} assd_final:{:.4f}+{:.4f}".format(avg_dc_final,std_dc_final, avg_hd_final,std_hd_final, avg_assd_final, std_assd_final))
 
-            # save per-case results for table alignment
-            time_str = time_module.strftime("%Y%m%d%H%M", time_module.localtime())
+            # Save per-case evaluation metrics.
+            time_str = time.strftime("%Y%m%d%H%M", time.localtime())
             data_frame = pd.DataFrame(
                 data={
                     'Case': case_name_all,
@@ -2205,7 +2182,7 @@ if __name__ == '__main__':
                         help='Log folder.')
     parser.add_argument('--only_bn_updated', default=True, required=False,
                         help='which part to be updated.')
-    parser.add_argument('--tag', default="Base2_test", required=False,
+    parser.add_argument('--tag', default="Prostate", required=False,
                         help='Run identifier.')
     parser.add_argument('--patch_size', type=int, nargs='+', default=[512, 512], required=False,
                         help='patch size.')
@@ -2219,9 +2196,10 @@ if __name__ == '__main__':
                         help="restore from checkpoint and continue training.")
     parser.add_argument('--num_threads', type=int, default=0, required=False,
                         help="Threads number of dataloader.")
-    parser.add_argument('-r', '--root', default='../medical_TTA/data/RIGAPlus/', required=False,
-                        help='dataset root folder.')
-    parser.add_argument('--ts_csv', nargs='+', default=['../medical_TTA/data/RIGAPlus/MESSIDOR_Base2_test.csv'], required=False, help='test csv file.')
+    parser.add_argument('-r', '--root', default=None,
+                        help='Prostate data root if omitted from the PASS site configuration.')
+    parser.add_argument('--ts_csv', nargs='+', default=None,
+                        help='Test CSV files if omitted from the PASS site configuration.')
     parser.add_argument('--optim_steps', type=int, default=1, required=False,
                         help='optimization steps.')
     parser.add_argument('--pretrained_model', default='log_dir/UNet_Source_Model/checkpoints/model_best.model', required=False,
@@ -2293,25 +2271,16 @@ if __name__ == '__main__':
         help='Keep the CLI-provided --tag (do not overwrite with domain config tag).',
     )
     parser.add_argument('--exp_name', type=str, default="", help='Extra name suffix for log folder.')
-    parser.add_argument('--use_vida', action='store_true', help='Enable ViDA (HR/LR + HKA) adapter inside UNet_SPTTA.')
-    parser.add_argument('--vida_rank', type=int, default=64, help='Low-rank dimension for ViDA adapter.')
-    parser.add_argument('--vida_hka_hidden', type=int, default=128, help='Hidden dim for HKA gate.')
     parser.add_argument('--train_prompt', action='store_true', help='Train prompt parameters during adaptation.')
     parser.add_argument('--no-train_prompt', dest='train_prompt', action='store_false')
     parser.set_defaults(train_prompt=True)
     parser.add_argument('--train_data_adaptor', action='store_true', help='Train data_adaptor during adaptation.')
     parser.add_argument('--no-train_data_adaptor', dest='train_data_adaptor', action='store_false')
     parser.set_defaults(train_data_adaptor=True)
-    parser.add_argument('--train_vida', action='store_true', help='Train ViDA parameters during adaptation.')
-    parser.add_argument('--no-train_vida', dest='train_vida', action='store_false')
-    parser.set_defaults(train_vida=True)
-
     parser.add_argument('--lr_bn', type=float, default=None, help='LR for BN params (defaults to initial_lr).')
     parser.add_argument('--lr_prompt', type=float, default=1e-3, help='LR for prompt params.')
     parser.add_argument('--lr_data', type=float, default=1e-3, help='LR for data_adaptor params.')
-    parser.add_argument('--lr_vida', type=float, default=1e-4, help='LR for ViDA params.')
-    parser.add_argument('--wd_vida', type=float, default=1e-5, help='Weight decay for ViDA params.')
-    parser.add_argument('--wd_other', type=float, default=0.0, help='Weight decay for non-ViDA params.')
+    parser.add_argument('--wd_other', type=float, default=0.0, help='Weight decay for trainable parameters.')
     parser.add_argument('--clip_guided', action='store_true', help='Enable CLIP-prior guided online updates.')
     parser.add_argument('--require_clip_prior', action='store_true',
                         help='Require a valid <domain>/<case>_clip.npz map and slice index for every case.')
@@ -2583,6 +2552,8 @@ if __name__ == '__main__':
         args.tag = cli_tag
     if args.override_ts_csv:
         args.ts_csv = args.override_ts_csv
+    if not args.root or not args.ts_csv:
+        parser.error("Set root and ts_csv in the PASS site configuration or supply --root and --ts_csv.")
     if args.override_batch_size is not None:
         args.batch_size = int(args.override_batch_size)
     if args.override_model_episodic is not None:

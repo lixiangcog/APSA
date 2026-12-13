@@ -9,7 +9,6 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import torch
 import torch.nn.functional as F
-import torch.nn as nn
 from PIL import Image
 from torch.autograd import Variable
 from torch.utils.data import DataLoader
@@ -26,49 +25,6 @@ from dataloaders.convert_csv_to_list import convert_labeled_list
 
 
 torch.set_num_threads(1)
-
-
-class ShiftDecomposedAdapter(nn.Module):
-    """
-    Lightweight ViDA-style adapter for fundus CTTA.
-    - SSB: shift-sensitive branch (depthwise 3x3 + pointwise 1x1)
-    - SIB: shift-invariant branch (low-rank 1x1 bottleneck)
-    - SAF: shift-aware fusion (global-pooled gate -> alpha/beta)
-    """
-
-    def __init__(self, in_ch: int = 3, rank: int = 4, init_scale: float = 0.0):
-        super().__init__()
-        r = int(max(2, rank))
-        self.ssb = nn.Sequential(
-            nn.Conv2d(in_ch, in_ch, kernel_size=3, padding=1, groups=in_ch, bias=False),
-            nn.Conv2d(in_ch, in_ch, kernel_size=1, bias=False),
-        )
-        self.sib_down = nn.Conv2d(in_ch, r, kernel_size=1, bias=False)
-        self.sib_up = nn.Conv2d(r, in_ch, kernel_size=1, bias=False)
-        self.saf = nn.Sequential(
-            nn.AdaptiveAvgPool2d(1),
-            nn.Conv2d(in_ch, max(8, 2 * r), kernel_size=1),
-            nn.ReLU(inplace=True),
-            nn.Conv2d(max(8, 2 * r), 2, kernel_size=1),
-        )
-        # Learnable residual strength. Start near identity for stability.
-        self.scale = nn.Parameter(torch.tensor(float(init_scale), dtype=torch.float32))
-        self.reset_parameters()
-
-    def reset_parameters(self) -> None:
-        for m in self.modules():
-            if isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        g = self.saf(x)  # [B,2,1,1]
-        g = torch.softmax(g, dim=1)
-        alpha = g[:, 0:1]
-        beta = g[:, 1:2]
-        y_ssb = self.ssb(x)
-        y_sib = self.sib_up(self.sib_down(x))
-        # Residual fusion: stable and parameter-efficient.
-        return x + self.scale * (alpha * y_ssb + beta * y_sib)
 
 
 def _build_target_csvs(targets: List[str]) -> List[str]:
@@ -680,79 +636,6 @@ def _estimate_cup_radius_by_ring(
         return None, ring_rel
     return float(best_r), ring_rel
 
-def _estimate_disc_center_geom(x01: torch.Tensor) -> Tuple[Optional[Tuple[float, float]], float]:
-    """Estimate optic disc center from image intensity (0..1).
-
-    Returns ((cy,cx) in pixels, conf in [0,1]).
-    Heuristic: disc is a bright, compact region; search in a central ROI to avoid borders.
-    """
-    from scipy.ndimage import binary_closing, binary_opening, gaussian_filter, label
-
-    if x01.dim() != 4 or x01.shape[0] != 1 or x01.shape[1] < 1:
-        return None, 0.0
-    x = x01.detach().float().cpu().numpy()[0]  # C,H,W
-    h, w = int(x.shape[1]), int(x.shape[2])
-    if h < 32 or w < 32:
-        return None, 0.0
-
-    # Prefer green channel (fundus often has strongest contrast there), fallback to mean.
-    if x.shape[0] >= 2:
-        img = x[1]
-    else:
-        img = x.mean(axis=0)
-
-    img = np.clip(img, 0.0, 1.0).astype(np.float32)
-    img_blur = gaussian_filter(img, sigma=3.0)
-
-    y1, y2 = int(0.10 * h), int(0.90 * h)
-    x1, x2 = int(0.10 * w), int(0.90 * w)
-    roi = img_blur[y1:y2, x1:x2]
-    if roi.size == 0:
-        return None, 0.0
-
-    thr = float(np.percentile(roi, 92.0))
-    bw = (roi >= thr).astype(bool)
-    bw = binary_opening(bw, structure=np.ones((3, 3), dtype=bool))
-    bw = binary_closing(bw, structure=np.ones((5, 5), dtype=bool))
-
-    labels, num = label(bw)
-    if num <= 0:
-        return None, 0.0
-
-    best = None
-    best_score = -1e18
-    for k in range(1, num + 1):
-        area = float((labels == k).sum())
-        if area < 120:
-            continue
-        ys, xs = np.where(labels == k)
-        if ys.size == 0:
-            continue
-        cy_k = float(ys.mean())
-        cx_k = float(xs.mean())
-        gx = float(cx_k + x1)
-        gy = float(cy_k + y1)
-
-        cxn = gx / max(1.0, float(w))
-        cyn = gy / max(1.0, float(h))
-        c_pref = 1.0 - 0.8 * abs(cxn - 0.5) - 0.8 * abs(cyn - 0.5)
-        c_pref = max(0.0, min(1.0, c_pref))
-
-        # We avoid contour-based circularity here to keep dependencies minimal (no OpenCV).
-        score = area * (0.60 + 0.40 * c_pref)
-        if score > best_score:
-            best_score = score
-            best = (gy, gx, area, c_pref)
-
-    if best is None:
-        return None, 0.0
-    gy, gx, area, c_pref = best
-    area_pref = max(0.0, min(1.0, area / (0.08 * h * w)))
-    conf = float(0.25 + 0.55 * area_pref + 0.20 * c_pref)
-    conf = max(0.0, min(1.0, conf))
-    return (float(gy), float(gx)), conf
-
-
 @dataclass
 class GateStats:
     score: float
@@ -1318,16 +1201,12 @@ class RATTA_OPTIC:
         # Adaptation scope (beyond prompt)
         self.adapt_bn_affine = bool(getattr(config, "adapt_bn_affine", False))
         self.adapt_head = bool(getattr(config, "adapt_head", False))
-        self.use_vida = bool(getattr(config, "use_vida", False))
-        self.vida_rank = int(getattr(config, "vida_rank", 4))
-        self.vida_init_scale = float(getattr(config, "vida_init_scale", 0.0))
 
         # Model EMA (teacher)
         self.use_model_ema = bool(getattr(config, "use_model_ema", False))
         self.model_ema_m = float(getattr(config, "model_ema_m", 0.99))
         self.w_consistency = float(getattr(config, "w_consistency", 0.0))
         self.ema_model = None
-        self.vida_adapter: Optional[ShiftDecomposedAdapter] = None
 
         self._build()
 
@@ -1365,13 +1244,6 @@ class RATTA_OPTIC:
                 p.requires_grad_(True)
                 model_params.append(p)
 
-        vida_params: List[torch.nn.Parameter] = []
-        if self.use_vida:
-            self.vida_adapter = ShiftDecomposedAdapter(in_ch=3, rank=self.vida_rank, init_scale=self.vida_init_scale).to(self.device)
-            for p in self.vida_adapter.parameters():
-                p.requires_grad_(True)
-                vida_params.append(p)
-
         if self.use_model_ema and (self.adapt_bn_affine or self.adapt_head):
             import copy
 
@@ -1400,8 +1272,6 @@ class RATTA_OPTIC:
         param_groups = [{"params": list(self.prompt.parameters()), "lr": self.lr}]
         if model_params:
             param_groups.append({"params": model_params, "lr": self.model_lr})
-        if vida_params:
-            param_groups.append({"params": vida_params, "lr": self.model_lr})
 
         if self.optim == "SGD":
             self.optimizer = torch.optim.SGD(
@@ -1469,35 +1339,19 @@ class RATTA_OPTIC:
     def _prompt_restore(self, state: Dict[str, torch.Tensor]) -> None:
         self.prompt.load_state_dict(state, strict=True)
 
-    def _vida_snapshot(self) -> Optional[Dict[str, torch.Tensor]]:
-        if self.vida_adapter is None:
-            return None
-        return {k: v.detach().clone() for k, v in self.vida_adapter.state_dict().items()}
-
-    def _vida_restore(self, state: Optional[Dict[str, torch.Tensor]]) -> None:
-        if self.vida_adapter is None or state is None:
-            return
-        self.vida_adapter.load_state_dict(state, strict=True)
-
     def _infer_with_prompt(self, x: torch.Tensor, use_ema: bool = False) -> Tuple[torch.Tensor, np.ndarray]:
         self.model.eval()
-        if self.vida_adapter is not None:
-            self.vida_adapter.eval()
         # Do not advance AdaBN "new sample" counter during pure inference.
         self.model.change_BN_status(new_sample=False)
         if use_ema and self.ema_prompt is not None:
             self.ema_prompt.eval()
             with torch.no_grad():
                 prompt_x, low_freq = self.ema_prompt(x)
-                if self.vida_adapter is not None:
-                    prompt_x = self.vida_adapter(prompt_x)
                 pred_logit, _, _ = self.model(prompt_x)
         else:
             self.prompt.eval()
             with torch.no_grad():
                 prompt_x, low_freq = self.prompt(x)
-                if self.vida_adapter is not None:
-                    prompt_x = self.vida_adapter(prompt_x)
                 pred_logit, _, _ = self.model(prompt_x)
         return pred_logit, low_freq.detach().cpu().numpy()
 
@@ -1533,15 +1387,11 @@ class RATTA_OPTIC:
         # Train prompt for iters steps (default 1, like VPTTA)
         self.model.eval()
         self.prompt.train()
-        if self.vida_adapter is not None:
-            self.vida_adapter.train()
         self.model.change_BN_status(new_sample=True)
 
         loss_last = 0.0
         for _ in range(self.iters):
             prompt_x, _ = self.prompt(x)
-            if self.vida_adapter is not None:
-                prompt_x = self.vida_adapter(prompt_x)
             pred_logit, _, _ = self.model(prompt_x)
 
             times, bn_loss = 0, 0.0
@@ -1803,7 +1653,6 @@ class RATTA_OPTIC:
             # Snapshot before update (for rollback)
             snap = self._prompt_snapshot()
             snap_model = self._model_trainable_state()
-            snap_vida = self._vida_snapshot()
 
             # Pre-update prediction (after init, before training)
             pred_pre_logit, low_freq_pre = self._infer_with_prompt(x, use_ema=False)
@@ -1947,7 +1796,6 @@ class RATTA_OPTIC:
                 else:
                     self._prompt_restore(snap)
                     self._model_restore_trainable(snap_model)
-                    self._vida_restore(snap_vida)
                     pred_use_logit = pred_pre_logit
                     low_freq_use = low_freq_pre
             else:
@@ -1991,8 +1839,6 @@ class RATTA_OPTIC:
             if self.ema_model is not None:
                 with torch.no_grad():
                     prompt_x, _ = self.prompt(x)
-                    if self.vida_adapter is not None:
-                        prompt_x = self.vida_adapter(prompt_x)
                     t_logit, _, _ = self.ema_model(prompt_x)
                     t_prob = torch.sigmoid(t_logit)
                 if _gate_score(
@@ -2283,9 +2129,6 @@ if __name__ == "__main__":
     parser.add_argument("--clip_weight_by_conf", action="store_true", help="Scale CLIP loss weight by CLIP confidence.")
 
     # Stronger adaptation scope (optional)
-    parser.add_argument("--use_vida", action="store_true", help="Enable lightweight ViDA/SDA adapter on prompted input.")
-    parser.add_argument("--vida_rank", type=int, default=4, help="Low-rank width for ViDA/SDA adapter.")
-    parser.add_argument("--vida_init_scale", type=float, default=0.0, help="Initial residual strength for ViDA adapter (0 keeps identity at start).")
     parser.add_argument("--adapt_bn_affine", action="store_true", help="Also adapt AdaBN affine (gamma/beta).")
     parser.add_argument("--adapt_head", action="store_true", help="Also adapt seg_head conv weights.")
     parser.add_argument("--use_model_ema", action="store_true", help="Maintain EMA of adapted model params as teacher.")
