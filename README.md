@@ -45,8 +45,8 @@ reference masks for scoring. Each baseline requires its own implementation.
 | Prostate MRI (Table 3) | [Prostate runner](configs/run_prostate.sh) | APSA-compatible PASS, the RUNMC checkpoint and five target sites. Use the [map generator](apsa/prostate/generate_biomedclip_priors.py) with BiomedCLIP and set `CLIP_PRIOR_ROOT`. Compute HD95 using each scan’s native voxel spacing. |
 | Fundus (Table 4) | [Fundus runner](configs/run_fundus.sh) | VPTTA’s OPTIC environment, optic-disc crops, ordered target lists and five source checkpoints. |
 
-The prostate runner updates normalization parameters, feature prompts and the
-data adapter.
+The prostate runner implements a variant of the Table 3 model. It updates
+normalization parameters, feature prompts and the data adapter.
 
 Component tests used synthetic prostate maps and synthetic fundus inputs
 with a mock fundus model.
@@ -59,15 +59,15 @@ Gains are percentage points over source-only inference.
 | Task | Source only | Comparator | APSA | Gain | Reference |
 | --- | ---: | ---: | ---: | ---: | --- |
 | Cardiac M&Ms | 69.72 | A3-TTA 79.23 | **80.37** | +10.65 | Table 1 |
-| Multi-site prostate MRI (full model) | 72.36 | PASS 77.14 | **80.37** | +8.01 | Table 3 |
+| Multi-site prostate MRI | 72.36 | PASS 77.14 | **80.37** | +8.01 | Table 3 |
 | Fundus optic disc and cup | 66.06 | VPTTA 71.93 | **74.48** | +8.42 | Table 4 |
 
 - **Cardiac** — Average LV, MYO and RV within each slice, then pool all 4,091
   slices. APSA reports DSC 80.37 ± 15.53% and ASSD 2.85 ± 1.79 nominal mm
   (Tables 1–2). The ASSD protocol uses a 1 mm grid and a 10 mm cap.
-- **Prostate** — With native post-processing and equal weighting across the
-  five sites, the full model achieved DSC 80.37 ± 4.13% and HD95 8.35 ± 1.30 mm.
-  Table 3 uses native voxel spacing. Table 5 reports voxel-grid distances.
+- **Prostate** — Table 3 reports DSC 80.37 ± 4.13% and HD95 8.35 ± 1.30 mm
+  with native post-processing, native voxel spacing and equal weighting across
+  the five sites. Table 5 reports voxel-grid distances.
 - **Fundus** — Average optic disc (OD) and cup (OC) DSC per image, then images
   within each source run, then the five source means equally. APSA reports
   OD 81.95% and OC 67.00%. VPTTA uses the same checkpoints and short streams.
@@ -164,7 +164,7 @@ respectively. Each site starts from the same source state. Updates persist
 between patients within a site. The runner makes three passes over each
 volume with batches of 16 slices. Missing or incompatible maps stop the run.
 
-The default `EXP_NAME` is `apsa_no_rank64`. Prediction archives under
+The default `EXP_NAME` is `apsa_prostate`. Prediction archives under
 `OUTPUT_ROOT` contain the selected mask (`pred_final`) and reference mask
 (`target`). For HD95 in millimetres, compute distances separately from these
 two masks using each scan’s native voxel spacing.

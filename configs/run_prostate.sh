@@ -10,7 +10,7 @@ OUTPUT_ROOT="${OUTPUT_ROOT:-${REPO_ROOT}/outputs/prostate}"
 CLIP_PRIOR_ROOT="${CLIP_PRIOR_ROOT:-${BASE_ROOT}/data/MRI_prostate/clip_priors}"
 GPU="${GPU:-0}"
 DOMAINS="${DOMAINS:-BMC I2CVB UCL BIDMC HK}"
-EXP_NAME="${EXP_NAME:-apsa_no_rank64}"
+EXP_NAME="${EXP_NAME:-apsa_prostate}"
 
 for path in "${BASE_ROOT}" "${CLIP_PRIOR_ROOT}"; do
   [[ -d "${path}" ]] || { echo "Missing required directory: ${path}" >&2; exit 2; }
