@@ -7,7 +7,7 @@ each incoming scan or image. Which segmentation should be returned now? Which
 model state should the next input inherit? A useful mask can still come from an
 update that should be reverted.
 
-[Results](#results) · [Setup](#setup) · [Cardiac MRI](#cardiac-mri) · [Prostate MRI](#prostate-mri) · [Fundus segmentation](#fundus-segmentation)
+[Reproducibility](#reproducibility) · [Results](#results) · [Setup](#setup) · [Cardiac MRI](#cardiac-mri) · [Prostate MRI](#prostate-mri) · [Fundus segmentation](#fundus-segmentation)
 
 ![Comparison of source-only inference, model and prompt adaptation, and APSA](assets/apsa_overview.png)
 
@@ -35,6 +35,27 @@ Online adaptation, selection and retention use fixed settings without target
 annotations. The evaluation loaders also read labels for scoring. The manuscript
 describes the target domains and lists used during development in Section 4.1.
 
+## Reproducibility
+
+This repository includes the APSA implementations, configurations and launch
+scripts for all three tasks. It excludes datasets, model weights and
+patient-specific maps.
+
+**The repository alone cannot regenerate the benchmark predictions or scores
+in Tables 1–4.** Each task requires external software, images and source
+checkpoints, along with reference masks for scoring.
+
+| Manuscript | APSA entry point | Resources and evaluation steps |
+| --- | --- | --- |
+| Tables 1–2 · Cardiac MRI | [Cardiac runner](configs/run_cardiac.sh) | Use A3-TTA, preprocessed M&Ms slices and the domain A checkpoint. Evaluate ASSD on the nominal 1 mm grid. |
+| Table 3 · Prostate MRI | [Prostate runner](configs/run_prostate.sh) | Use an APSA-compatible PASS checkout, the RUNMC checkpoint and five target sites. Run the [map generator](apsa/prostate/generate_biomedclip_priors.py) with BiomedCLIP and set `CLIP_PRIOR_ROOT`. Evaluate HD95 separately on selected masks using each scan’s native voxel spacing. |
+| Table 4 · Fundus | [Fundus runner](configs/run_fundus.sh) | Use VPTTA’s OPTIC environment, optic-disc crops, ordered target lists and the five corresponding source checkpoints. |
+
+The task sections below describe the interfaces, input formats and commands.
+Repeating the baseline comparisons also requires the respective baseline
+implementations. End-to-end benchmark reproduction with this release remains
+unverified.
+
 ## Results
 
 Mean Dice similarity coefficient (DSC, %) reported in the manuscript.
@@ -58,10 +79,10 @@ Gains are percentage points over source-only inference.
 
 ## Setup
 
-This repository provides the APSA runners and configurations. **Datasets,
-patient-specific maps and model weights are not distributed here.** Obtain
-the datasets and source checkpoints separately under their respective terms.
-Use a fresh output directory when changing protocols.
+Obtain datasets and checkpoints separately under their respective terms.
+Keep source images, patient-specific maps, reference masks and per-case outputs
+outside the checkout. Set `OUTPUT_ROOT` to a private directory and use a fresh
+output directory when changing protocols.
 
 ```bash
 git clone https://github.com/lixiangcog/APSA.git
