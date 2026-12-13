@@ -41,9 +41,9 @@ This repository includes the APSA implementations, configurations and launch
 scripts for all three tasks. It excludes datasets, model weights and
 patient-specific maps.
 
-**The repository alone cannot regenerate the benchmark predictions or scores
-in Tables 1–4.** Each task requires external software, images and source
-checkpoints, along with reference masks for scoring.
+Reproducing the reported results requires the external dependencies,
+datasets, source-model checkpoints and task-specific evaluation procedures
+described below.
 
 | Manuscript | APSA entry point | Resources and evaluation steps |
 | --- | --- | --- |
