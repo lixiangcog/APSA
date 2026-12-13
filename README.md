@@ -46,8 +46,7 @@ reference masks for scoring. Each baseline requires its own implementation.
 | Fundus (Table 4) | [Fundus runner](configs/run_fundus.sh) | VPTTA’s OPTIC environment, optic-disc crops, ordered target lists and five source checkpoints. |
 
 The prostate runner updates normalization parameters, feature prompts and the
-data adapter. It omits the rank-64 adapter and separate optimizer group used
-in the Table 3 experiments.
+data adapter.
 
 Component tests used synthetic prostate maps and synthetic fundus inputs
 with a mock fundus model.
