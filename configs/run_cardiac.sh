@@ -93,11 +93,11 @@ run_variant() {
 
   case "$policy_name" in
     paper)
-      # Section 3.4 compares the persistent one-step prediction with the frozen source.
+      # Compare the one-step prediction with the frozen source.
       rpr_args=(--entropy_margin 0.02 --drift_threshold 0.18 --geometry_margin 0.45)
       ;;
     current|plus)
-      # Keep the earlier calibrated pre-update policies as explicit alternatives.
+      # Include a calibrated pre-update comparison.
       local interval=1
       if [[ "$policy_name" == plus ]]; then
         "$PYTHON" - "$POLICY" "$SELECTED_INTERVAL" <<'CHECK'

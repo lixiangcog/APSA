@@ -1460,11 +1460,9 @@ def _centroid_distance(mask_a: torch.Tensor, mask_b: torch.Tensor) -> Optional[t
 
 
 def cardiac_topology_score(logits: torch.Tensor, ring_kernel: int = 9) -> float:
-    """Score coarse LV/MYO/RV topology; higher means more cardiac-like.
+    """Score LV, MYO and RV topology for branch ranking. Higher scores rank first.
 
-    Assumes the MMS/ACDC-style label order used by this repo:
-    class 1 ~= LV blood pool, class 2 ~= myocardium, class 3 ~= RV.
-    The score is deliberately soft and only used for unsupervised branch ranking.
+    The expected class order is LV blood pool (1), myocardium (2) and RV (3).
     """
     pred = logits.argmax(dim=1)
     scores: List[torch.Tensor] = []
@@ -1550,10 +1548,8 @@ def build_cardiac_prior(
 ) -> Dict[str, torch.Tensor]:
     """Build a target-time cardiac spatial prior from source predictions.
 
-    This is the cardiac analogue of the prostate CLIP/ellipse cue: it gives a
-    coarse class-aware localization target without using labels. It is source-
-    relative and deliberately smooth, so it should guide updates rather than
-    force exact source masks.
+    Smooth class-specific maps give the online update a coarse localization
+    target for each structure.
     """
     source_prob = torch.softmax(source_logits.detach(), dim=1)
     b, c, h, w = source_prob.shape
@@ -1600,11 +1596,7 @@ def build_cardiac_prior(
         class_maps[2] = _normalize01_torch((1.0 - rv_blend) * rv_prior + rv_blend * rv_top)
 
     if presence_preserving:
-        # Per-class min/max normalization above intentionally preserves spatial
-        # shape, but it also gives an absent class a unit-height prior.  Retain
-        # that shape only when the frozen source prediction supplies enough
-        # hard support.  This is especially important for tiny/absent apical
-        # and basal RV slices.
+        # Min-max scaling can give an absent class a unit peak. Gate by source support.
         gated_classes = {int(x) for x in (presence_classes or [])}
         source_pred = source_prob.argmax(dim=1)
         min_pixels = max(1, int(presence_min_pixels))
@@ -1650,8 +1642,6 @@ def build_cardiac_prior(
         class_prior = class_conditional * fg_prior
         prior_prob = torch.cat([bg_prior, class_prior], dim=1)
     else:
-        # Preserve the historical path byte-for-byte when the opt-in fix is
-        # disabled so frozen runs remain reproducible.
         class_prior = torch.cat(class_maps, dim=1) * fg_prior
         prior_prob = torch.cat([bg_prior, class_prior], dim=1)
         prior_prob = prior_prob / prior_prob.sum(dim=1, keepdim=True).clamp_min(1e-6)
@@ -1908,10 +1898,8 @@ def probe_future_state_pair(
 ) -> List[Dict[str, object]]:
     """Run matched local APL trajectories from accept/revert states.
 
-    Labels are used only to populate the returned offline audit. They never
-    influence the RPR decision, future APL updates, or the state propagated by
-    the main stream. Additional RPR decisions are disabled inside the local
-    trajectories so that the original trigger is the only intervention.
+    Labels provide offline metrics for each trajectory. Disabling subsequent
+    RPR decisions isolates the effect of the initial update.
     """
     rows: List[Dict[str, object]] = []
     dataset_size = len(dataset)
@@ -2703,9 +2691,8 @@ def _class_centroid(mask: torch.Tensor) -> Optional[torch.Tensor]:
 def cardiac_geometry_score(candidate_logits: torch.Tensor, source_logits: torch.Tensor) -> float:
     """Compare candidate cardiac anatomy to source-model anatomy without labels.
 
-    The score is intentionally conservative and relative: it rewards preserving
-    source-predicted class presence, class area ratios, and centroids for
-    LV/MYO/RV-like foreground classes. It is not a hard shape template.
+    The score measures agreement with the source prediction on class
+    presence, relative area and centroid for LV, MYO and RV.
     """
     cand = candidate_logits.argmax(dim=1)
     src = source_logits.argmax(dim=1)
@@ -2842,8 +2829,7 @@ def select_branch(
             return "final", "final_safe"
         return "adapted", "adapted_beats_final"
 
-    # Source is only a fallback. Its geometry cue is self-referential in cardiac
-    # MRI, so require adapted to be meaningfully worse before selecting source.
+    # Apply a margin because the source mask is also the geometry reference.
     if adapted_info["score"] >= source_info["score"] - float(source_fallback_margin):
         return "adapted", "final_blocked_adapted_safe"
     if allow_source_output:
@@ -3640,10 +3626,9 @@ def compose_consensus_rv_margin_candidate(
 ) -> torch.Tensor:
     """Add RV only where several independent APSA candidates agree.
 
-    ``base_logits`` provides the guarded LV/MYO/BG decisions.  The softer
-    ``reference_logits`` is used for uncertainty gating because cleaned logits
-    are intentionally near one-hot and therefore unsuitable for calibration.
-    Existing base RV pixels are never removed.
+    Preserve existing RV pixels in ``base_logits``. Use the softer
+    ``reference_logits`` for uncertainty gating because the cleaned logits
+    are nearly one-hot.
     """
     if base_logits.shape != reference_logits.shape or base_logits.ndim != 4:
         return base_logits
@@ -4335,9 +4320,7 @@ def evaluate_domain(
         if use_apssa and preupdate_rpr:
             with torch.no_grad():
                 pre_update_logits = a3_model.model(volume)
-            # A pre-update observation must not advance any mutable runtime
-            # state. This is a no-op for the clean BN configuration, whose
-            # running statistics are disabled, and protects future carriers.
+            # Restore any state changed by the pre-update forward pass.
             restore_a3_state(a3_model, snap_before_a3)
         if use_apssa and adapter_name == "tent" and float(apl_online_weight) > 0.0:
             adapted_logits = a3_model.forward_apl(
@@ -5343,10 +5326,7 @@ def evaluate_domain(
                 )
             paired_probe_events += 1
 
-        # RAR protects the online stream even when the current output remains a
-        # refined candidate. This is distinct from output-branch selection.
-        # Source inference has no online parameter state. Its APSA result can
-        # validate APL/MRE, but RAR is explicitly not applicable.
+        # Rollback changes the state for the next batch independently of mask selection.
         risk_reverted = bool(
             risk_aware_reversion
             and str(adapter_name).strip().lower() != "source"
@@ -5363,9 +5343,8 @@ def evaluate_domain(
                 checkpoint_state, rpr_checkpoint_rollback_span = checkpoint_controller.reject(
                     snap_before_a3
                 )
-                # A lagged checkpoint restores only the declared online model
-                # and optimizer state. It must not rewind the global RNG or
-                # data-stream progression to an earlier batch.
+                # Restore the model and optimizer while preserving the current
+                # RNG state and position in the data stream.
                 restore_a3_state(a3_model, checkpoint_state, restore_rng=False)
 
         state_best = best

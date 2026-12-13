@@ -136,8 +136,8 @@ def _optic_binary_anatomy_metrics(mask_2hw: np.ndarray) -> Dict[str, float]:
 def _optic_prob_anatomy_metrics(seg_prob: torch.Tensor) -> Dict[str, float]:
     """Soft and thresholded OD/OC anatomy metrics for diagnostics.
 
-    These are logged before/after online updates so we can detect CDR drift and
-    topology violations that final postprocess may hide.
+    Pre- and post-update metrics capture CDR drift and topology violations
+    before mask post-processing.
     """
     if seg_prob.dim() == 4:
         prob = seg_prob[0].detach()
@@ -433,7 +433,7 @@ def _estimate_disc_geom_center_radius(x01: torch.Tensor) -> Tuple[Optional[Tuple
     img = np.clip(img, 0.0, 1.0).astype(np.float32)
     img_blur = gaussian_filter(img, sigma=2.5)
 
-    # Candidate threshold on fov pixels only (no "center bias" — disc can be off-center).
+    # Estimate the threshold from pixels inside the field of view.
     vals = img_blur[fov > 0]
     if vals.size < 64:
         return None, 0.0, fov
@@ -513,8 +513,7 @@ def _estimate_disc_geom_center_radius(x01: torch.Tensor) -> Tuple[Optional[Tuple
 
     r = float(np.sqrt(max(float(area), 1.0) / np.pi))
 
-    # Optional refinement: use strongest edge along multiple rays to avoid under-estimating radius
-    # when the bright-core threshold captures only the disc center.
+    # Refine the bright-core radius using the strongest edge along each ray.
     rays_ratio = 0.0
     if cv2 is not None and r > 2.0:
         cx0 = float(gx)
@@ -735,8 +734,7 @@ def _postprocess_disc_cup(
     cup = seg_prob[0, 1].detach().cpu().numpy()
     disc_thr = float(disc_thr)
     cup_thr = float(cup_thr)
-    # If disc_thr <= 0, adaptively pick a threshold so disc area is roughly stable across domains.
-    # This helps datasets like Drishti_GS where a fixed threshold tends to under-cover the disc.
+    # Choose a quantile threshold for the target disc area fraction.
     if disc_thr <= 0:
         disc_target_ratio = float(disc_target_ratio)
         disc_target_ratio = max(0.02, min(0.35, disc_target_ratio))
@@ -828,7 +826,7 @@ def _gate_score(
     disc_area = float(disc.mean().detach().cpu().item())
     cup_area = float(cup.mean().detach().cpu().item())
 
-    # area regularization (very weak; avoids full-mask collapse)
+    # Penalize out-of-range disc areas and cup areas larger than the disc.
     area_pen = float(
         (
             torch.relu(disc.mean() - 0.35)
@@ -929,7 +927,7 @@ def _refine_prior_from_pred_disc(seg_prob: torch.Tensor, x01: torch.Tensor, sigm
     cx_px = float(cx_n.detach().cpu().item() * max(1.0, float(w - 1)))
     prior = _gaussian_prior_at(h, w, cy_px=cy_px, cx_px=cx_px, sigma=float(sigma)).to(device=disc.device, dtype=torch.float32)
 
-    # confidence combines low entropy and brightness sanity.
+    # Combine entropy and brightness penalties into a confidence score.
     conf = float(max(0.0, min(1.0, 1.0 - (ent / 0.55))) * max(0.0, min(1.0, 1.0 - (bright_pen / 0.20))))
     conf = max(0.0, min(1.0, conf))
     return prior, conf
@@ -1072,7 +1070,7 @@ class RATTA_OPTIC:
         log_path = os.path.join(log_root, time_now + ".log")
         sys.stdout = Logger(log_path, sys.stdout)
 
-        # Table 4 processes the four target domains in order, once per source.
+        # Process the target domains in list order.
         target_test_csv = _build_target_csvs_mode(config.Target_Dataset, getattr(config, "eval_split", "test"))
         ts_img_list, ts_label_list = convert_labeled_list(config.dataset_root, target_test_csv)
         target_test_dataset = OPTIC_dataset(config.dataset_root, ts_img_list, ts_label_list, config.image_size, img_normalize=True)
@@ -1371,7 +1369,7 @@ class RATTA_OPTIC:
             xx = torch.arange(w, dtype=torch.float32).view(1, w)
             cy_px = float((p * yy).sum().item() / mass)
             cx_px = float((p * xx).sum().item() / mass)
-        # Keep cup prior reasonably compact but not too peaky (cup is smaller yet not a point).
+        # Bound the cup prior width relative to the disc prior.
         s = float(max(0.25, min(0.95, self.cup_prior_sigma_scale)))
         sigma = float(max(0.06, float(self.prior_sigma) * s))
         return _gaussian_prior_at(h, w, cy_px=cy_px, cx_px=cx_px, sigma=sigma)
@@ -1412,8 +1410,7 @@ class RATTA_OPTIC:
                     1, 1, prior.shape[0], prior.shape[1]
                 )
 
-            # Eq. (6) uses the OD prior only to weight the containment loss.
-            # Direct localization terms are optional for other configurations.
+            # Set w_prior to zero to skip the direct disc localization loss.
             if self.w_prior == 0:
                 prior_loss = 0.0
             elif self.prior_loss_mode == "barrier":
@@ -1495,7 +1492,7 @@ class RATTA_OPTIC:
 
             clip_loss = 0.0
             if self.w_clip > 0.0 and self.clip is not None and not self.clip_gate_only:
-                # Use the same prior tensor (already CLIP-derived) as a very small additional stabilization term.
+                # Reuse the localization prior for the CLIP loss.
                 if w_roi is None:
                     clip_loss = F.binary_cross_entropy(disc, prior_t)
                 else:
@@ -1778,11 +1775,9 @@ class RATTA_OPTIC:
                 prior_barrier_power=self.prior_barrier_power,
             )
 
-            # Decide which to keep
             choose_post = True
             if self.enable_gate:
-                # Require improvement by at least gate_min_improve, otherwise prefer pre.
-                # Also allow a small margin (gate_margin) to avoid over-rejecting.
+                # Lower scores are better. The margin relaxes the required improvement.
                 if post_stats.score > pre_stats.score - self.gate_min_improve + self.gate_margin:
                     choose_post = False
             gate_reject = bool(self.enable_gate and not choose_post)

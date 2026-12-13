@@ -29,7 +29,7 @@ def _keep_largest_connected_component(x: np.ndarray, min_size: int = 0) -> np.nd
     elif arr.ndim == 3:
         structure = np.ones((3, 3, 3), dtype=np.uint8)
     else:
-        # fallback: treat everything as foreground (shouldn't happen here)
+        # Leave masks of other dimensions unchanged.
         return arr
 
     lab, n = ndi.label(arr, structure=structure)
@@ -391,7 +391,7 @@ def load_case_clip_prior(
         if os.path.exists(alt):
             path = alt
         else:
-            # Unified robustness: ellip prior can be derived from clip prior at runtime.
+            # Derive the ellipse from the CLIP map at runtime.
             if str(kind).lower().strip() in ("ellip", "ellipse", "blob", "pointblob"):
                 fname2 = f"{case_id}_clip.npz"
                 path2 = os.path.join(clip_prior_root, domain, fname2)
@@ -742,16 +742,10 @@ def _safe_branch_select(
     final_min_gain: float = 0.02,
     final_bias: float = 0.03,
 ) -> Tuple[str, str]:
-    """
-    Hierarchical, domain-agnostic branch selector.
+    """Rank source, adapted and final masks by test-time reliability.
 
-    Decision logic (no ground truth, no domain labels):
-    1. Compute composite reliability score for each candidate.
-    2. Guard against final degradation (entropy spike / area collapse vs adapted).
-    3. When source is clearly broken, allow adapted/final takeover.
-    4. Preserve adapted when it's good and final degrades.
-
-    Returns (best_branch, reason_string).
+    Filter candidates by entropy, foreground area and prior alignment.
+    Return the selected branch and the reason for its selection.
     """
     candidates = {
         "source": info_src,
@@ -759,7 +753,7 @@ def _safe_branch_select(
         "final": info_fin,
     }
 
-    # --- Step 1: compute reliability score for each candidate ---
+    # Score each candidate.
     def _rel_score(info: dict) -> float:
         s = 0.0
         if info.get("clip_align_mean") is not None:
@@ -776,8 +770,7 @@ def _safe_branch_select(
 
     scores = {k: _rel_score(v) for k, v in candidates.items()}
 
-    # --- Step 2: final quality guard ---
-    # Reject final if it clearly degrades relative to adapted
+    # Compare the final mask with the adapted mask.
     final_blocked = False
     ada_ent = info_ada["entropy_mean"]
     fin_ent = info_fin["entropy_mean"]
@@ -786,46 +779,33 @@ def _safe_branch_select(
     ada_area = info_ada.get("area_mean", 0.0)
     fin_area = info_fin.get("area_mean", 0.0)
 
-    # Final entropy significantly higher than adapted -> postprocess may have hurt.
-    # Use a conservative threshold: in prostate, useful LCC/post prior can slightly
-    # increase entropy while still removing distant false positives.
+    # Block the final mask when entropy exceeds both relative and absolute thresholds.
     if fin_ent > ada_ent * 1.8 and fin_ent > ada_ent + 0.006:
         final_blocked = True
-    # Final area collapsed relative to adapted (and adapted had reasonable area)
     if ada_area > 0.003 and fin_area < ada_area * 0.5:
         final_blocked = True
-    # Final alignment clearly worse than adapted
     if ada_align is not None and fin_align is not None:
         if fin_align < ada_align - 0.02:
             final_blocked = True
 
-    # --- Step 3: source viability check ---
-    # If source is clearly broken, adapted/final should be allowed to take over
+    # Check source reliability.
     src_score = scores.get("source", -999)
     ada_score = scores.get("adapted", -999)
     fin_score = scores.get("final", -999)
     src_broken = (not info_src.get("area_ok", True)) or src_score < -1.2  # source has poor reliability
 
-    # --- Step 4: pick best ---
-    # Among viable candidates, pick highest reliability score. Prefer final when
-    # it is close to adapted/source because it usually encodes the safer
-    # postprocessed anatomical output and reduces HD95 outliers.
+    # Rank eligible candidates.
     viable = {}
     if not final_blocked:
-        # Default mode keeps the historical mild preference for final outputs,
-        # which often reduce HD95. Conservative mode removes that bias and
-        # requires a measurable reliability gain before postprocessed/final
-        # predictions can override a good adapted branch.
+        # Conservative mode removes the bonus for the final mask.
         viable["final"] = fin_score if conservative else fin_score + float(final_bias)
     viable["adapted"] = ada_score
-    # Source is a fallback, not a default winner. Give it a small penalty unless
-    # both adaptation branches are geometrically unsafe.
+    # Waive the source penalty if both alternatives fail the area check.
     source_penalty = 0.04
     if not info_ada.get("area_ok", True) and not info_fin.get("area_ok", True):
         source_penalty = 0.0
     viable["source"] = src_score - source_penalty
 
-    # If source is broken AND adapted/final are at least somewhat better, exclude source
     if src_broken:
         max_other = max(ada_score, fin_score if not final_blocked else ada_score)
         if max_other > src_score + 0.05:  # others meaningfully better
@@ -835,9 +815,7 @@ def _safe_branch_select(
 
     adaptive_conservative = False
     if adaptive and not final_blocked:
-        # Conservative only when the non-final branch already looks reliable and
-        # final mainly changes the mask by inflating entropy/area. If source or
-        # adapted is unreliable, final remains allowed to rescue the case.
+        # Check for increased entropy or area when an alternative is reliable.
         adapted_plausible = info_ada.get("area_ok", True) and ada_ent < 0.006
         source_plausible = info_src.get("area_ok", True) and info_src["entropy_mean"] < 0.006
         final_entropy_inflated = fin_ent > ada_ent + 0.0025 and fin_ent > ada_ent * 1.35
@@ -858,9 +836,7 @@ def _safe_branch_select(
             non_final.pop("source", None)
         best_non_final = max(non_final, key=non_final.get)
         best_non_final_score = non_final[best_non_final]
-        # If final is only marginally better, prefer the non-final branch to
-        # avoid LCC/postprocess-induced Dice drops on domains where raw/adapted
-        # predictions are already anatomically plausible.
+        # Require a minimum gain over the best remaining candidate.
         if fin_score < best_non_final_score + float(final_min_gain):
             best = best_non_final
             reason_parts_extra = "conservative_final_rejected"
@@ -931,10 +907,7 @@ def _simple_mri_to_01(x: torch.Tensor) -> torch.Tensor:
 
 
 class BioMedCLIPSaliency:
-    """
-    On-the-fly BioMedCLIP patch-token similarity saliency (per slice).
-    Designed to provide a coarse localization cue, not a segmentation mask.
-    """
+    """Compute a coarse localization map per slice from BioMedCLIP patch similarities."""
 
     def __init__(
         self,
@@ -1093,7 +1066,7 @@ class BioMedCLIPSaliency:
         else:
             patch = _normalize01_torch(patch)
 
-        # Upsample to image space and lightly blur to avoid dotty look.
+        # Upsample and smooth the map in image space.
         up = F.interpolate(patch, size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)
         if self.patch_sigma > 0:
             up = _gaussian_blur_2d_torch(up, sigma=self.patch_sigma)
@@ -1151,8 +1124,7 @@ class Outer_Adapter(BaseAdapter):
         self._clip_slice_sigma_eff_last = None
         self._clip_prior_slice_idx_last = clip_prior_slice_idx if clip_prior_slice_idx is not None else None
 
-        # Optional: case-wise rollback. Snapshot current student/teacher weights and measure
-        # a pre-adaptation proxy on the *current* online network (important for non-episodic mode).
+        # Snapshot the current student and teacher before adapting to this case.
         rollback_enabled = bool(getattr(self.args, "case_rollback", False))
         rollback_snap = None
         pre_case_logits = None
@@ -1176,7 +1148,7 @@ class Outer_Adapter(BaseAdapter):
                 self.logger.info(f"[WARN] case_rollback pre-case logits failed: {e}")
                 pre_case_logits = None
 
-        # Baseline logits before adaptation (for case-level fallback / protection and slice_idx sanity checks).
+        # Cache source logits for fallback and slice index checks.
         baseline_logits = []
         with torch.no_grad():
             self.source_model.eval()
@@ -1223,10 +1195,7 @@ class Outer_Adapter(BaseAdapter):
                         sigma = float(getattr(self.args, "clip_slice_sigma", 0.0))
                         radius = int(getattr(self.args, "clip_slice_radius", 0) or 0)
 
-                        # Unified slice_idx reliability gate:
-                        # If slice_idx looks mismatched vs a coarse source prediction proxy, auto-disable
-                        # slice gating by inflating sigma (prevents domain collapse), but still allows
-                        # slice gating to help domains where slice_idx is meaningful (e.g. I2CVB).
+                        # Widen the slice window as the prior diverges from the peak source area.
                         sigma_eff = sigma
                         if bool(getattr(self.args, "clip_slice_auto_gate", False)):
                             try:
@@ -1299,17 +1268,15 @@ class Outer_Adapter(BaseAdapter):
                     smooth_sigma=sm,
                 ).to(device=self.device, dtype=clip_weight_case.dtype)
 
-        # Unified, test-time-only adaptation: estimate confidence of CLIP guidance on this *case* and
-        # automatically down-weight/soften it when it appears unreliable (no domain-specific tuning).
+        # Weight the CLIP prior by its reliability for this volume.
         if getattr(self.args, "clip_guided", False) and clip_weight_case is not None:
             try:
                 w_rel = clip_weight_case_raw if clip_weight_case_raw is not None else clip_weight_case
-                # 1) Intrinsic peakiness (saliency concentrated?) per slice.
+                # Measure saliency concentration per slice.
                 conf_peak = _saliency_confidence(w_rel)  # [N]
                 src_logits_all = torch.cat(baseline_logits, dim=0).detach()
                 src_area = float(_pred_area_ratio_from_logits(src_logits_all, thr=0.5).mean().item())
-                # 2) Agreement with source prediction (avoid trusting a sharp but off-target prior),
-                # but when the source collapses to (near) all-background, *do not* use it to down-weight CLIP.
+                # Skip source agreement when the predicted foreground is too small.
                 if src_area < float(getattr(self.args, "clip_rel_src_area_min", 0.002)):
                     conf_align = torch.ones_like(conf_peak)
                     conf_center = torch.ones_like(conf_peak)
@@ -1318,7 +1285,7 @@ class Outer_Adapter(BaseAdapter):
                     rel_thr = float(getattr(self.args, "clip_rel_thr", 0.0))
                     rel_temp = float(getattr(self.args, "clip_rel_temp", 0.1))
                     conf_align = sigmoid_gate(align, thr=rel_thr, temp=rel_temp, floor=0.0).detach().clamp(0.0, 1.0)
-                    # 3) Center agreement between source centroid and prior peak (penalize gross mis-localization).
+                    # Measure the offset between the source centroid and the prior peak.
                     src_c = _centroid_xy_from_logits_3d(src_logits_all, thr=0.5)
                     if src_c is not None:
                         px, py = src_c
@@ -1338,7 +1305,7 @@ class Outer_Adapter(BaseAdapter):
 
                 clip_q_case = (conf_peak * conf_align * conf_center).detach().clamp(0.0, 1.0)  # [N]
 
-                # Optionally blend with a generic anatomical blob; this keeps a unified config fair across domains.
+                # Blend the CLIP map with a generic anatomical prior.
                 if bool(getattr(self.args, "clip_auto_blend", True)):
                     h0 = int(clip_weight_case.shape[-2])
                     w0 = int(clip_weight_case.shape[-1])
@@ -1839,10 +1806,7 @@ class Outer_Adapter(BaseAdapter):
             except Exception as e:
                 self.logger.info(f"[WARN] case_rollback failed: {e}")
 
-        # Hard safety guard: if the final predictions for this case collapse to an implausible
-        # foreground area ratio, replace them with source predictions (and rollback weights).
-        #
-        # This catches confident all-background failures that entropy/confidence proxies may miss.
+        # Fall back to the source if the foreground area falls outside the configured range.
         try:
             g_min = getattr(self.args, "case_guard_area_min", None)
             g_max = getattr(self.args, "case_guard_area_max", None)
@@ -1862,8 +1826,7 @@ class Outer_Adapter(BaseAdapter):
                         self.logger.info("[case_guard] rollback weights to pre-case snapshot")
                         _restore_ema_wrapper_state(self.model, rollback_snap)
 
-            # Extra safety: if prediction centroid is far from the CLIP prior peak, treat as mis-localized
-            # and fall back to source (also rollback weights). This helps reduce catastrophic HD95 outliers.
+            # Check the distance from the predicted centroid to the CLIP peak.
             c_max = getattr(self.args, "case_guard_center_max", None)
             if c_max is not None and getattr(self.args, "clip_guided", False):
                 post_logits_all = torch.cat(preds_after_one_case, dim=0).detach()
@@ -1904,8 +1867,7 @@ class Outer_Adapter(BaseAdapter):
         except Exception as e:
             self.logger.info(f"[WARN] case_guard failed: {e}")
 
-        # Safe Branch Selector: domain-agnostic per-case selection between candidate outputs.
-        # Uses test-time reliability signals only (no ground truth, no domain labels).
+        # Rank candidate masks using per-case reliability scores.
         if getattr(self.args, "safe_branch_selector", False):
             try:
                 src_logits_all = torch.cat(baseline_logits, dim=0).detach()
@@ -1931,8 +1893,7 @@ class Outer_Adapter(BaseAdapter):
                     final_bias=float(getattr(self.args, "safe_branch_selector_final_bias", 0.03)),
                 )
 
-                # Case-level selection only. Per-slice source/adapted mixing breaks
-                # 3D anatomical continuity and caused HD95 outliers on prostate.
+                # Select one branch for the entire volume.
                 if best == "source":
                     selected_preds = list(baseline_logits)
                 elif best == "adapted":
@@ -1940,9 +1901,7 @@ class Outer_Adapter(BaseAdapter):
                 else:
                     selected_preds = list(preds_after_one_case)
 
-                # Keep raw output as the adapted branch unless it is globally unsafe.
-                # Dice_final carries the selector decision; raw remains useful for
-                # reporting and avoids postprocess-induced Dice drops.
+                # Keep the raw prediction separate from the selected volume.
                 if best == "source" and (not info_ada.get("area_ok", True)):
                     preds = list(baseline_logits)
                 else:
@@ -1967,8 +1926,7 @@ class Outer_Adapter(BaseAdapter):
             except Exception as e:
                 self.logger.info(f"[WARN] safe_branch_selector failed: {e}")
 
-        # Expose CLIP reliability to evaluation-time postprocess (e.g., CC-by-prior).
-        # If CLIP is unreliable for this case/domain, downstream steps should avoid using the prior.
+        # Cache prior reliability for connected-component selection.
         try:
             if clip_q_case is not None:
                 self._clip_q_mean_last = float(clip_q_case.mean().detach().cpu().item())
@@ -2051,12 +2009,10 @@ class Outer_Adapter(BaseAdapter):
                 pred_array_final = pred_aggregated_final.detach().squeeze().cpu().numpy()
 
                 target_array = seg.squeeze().cpu().numpy()
-                # Postprocess: connected-component filtering to suppress distant FPs that can dominate HD95.
+                # Filter connected components before scoring.
                 min_size = int(getattr(self.args, "post_lcc_min_size", 0) or 0)
                 if getattr(self.args, "post_cc_by_prior", False) and clip_prior_hw is not None:
-                    # Use CLIP prior (offline) to select the most plausible component.
-                    # IMPORTANT: only trust the prior when CLIP reliability for this case is high enough,
-                    # otherwise fall back to largest-CC to avoid catastrophic failures on some domains.
+                    # Use the largest component when prior reliability falls below the threshold.
                     q_mean = getattr(self, "_clip_q_mean_last", None)
                     q_min = float(getattr(self.args, "post_cc_by_prior_qmin", 0.0) or 0.0)
                     if q_min > 0.0 and (q_mean is None or float(q_mean) < q_min):
@@ -2091,9 +2047,7 @@ class Outer_Adapter(BaseAdapter):
                 dc, assd, hd = get_dice_assd_hd(target_array, pred_array, self.logger)
                 dc_final,assd_final, hd_final = get_dice_assd_hd(target_array, pred_array_final, self.logger)
 
-                # Optional diagnostic/pipeline artifact for candidate-level selection.
-                # The selector only uses the prediction masks; the target is stored only
-                # to evaluate the selected result offline after selection.
+                # Save predictions and reference masks for offline scoring.
                 if self.args.save_pre:
                     try:
                         pred_dir = os.path.join(self.log_folder, 'predictions')
@@ -2379,7 +2333,7 @@ if __name__ == '__main__':
     parser.add_argument('--aum_gate_temp', type=float, default=0.1, help='Temperature for AMU/AUM gate sigmoid (0 => hard).')
     parser.add_argument('--aum_gate_floor', type=float, default=0.0, help='Min gate value in [0,1) to avoid freezing teacher.')
 
-    # Safe Branch Selector: domain-agnostic auto-selection between source / adapted / final outputs.
+    # Per-case branch selection
     parser.add_argument(
         '--safe_branch_selector',
         action='store_true',
@@ -2426,7 +2380,7 @@ if __name__ == '__main__':
         help='Reliability bonus for the final/postprocessed branch when conservative mode is disabled.',
     )
 
-    # Case-level fallback / protection (avoid catastrophic drift on hard cases)
+    # Case-level fallback
     parser.add_argument('--case_fallback', action='store_true', help='Revert Dice_final to source for a case if adaptation looks worse by a proxy.')
     parser.add_argument('--case_fallback_metric', type=str, default='entropy', choices=['entropy', 'clip_align', 'teacher_conf'], help='Proxy metric for case fallback.')
     parser.add_argument('--case_fallback_margin', type=float, default=0.0, help='Allowed degradation margin before fallback (metric-dependent).')

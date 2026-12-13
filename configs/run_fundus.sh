@@ -26,7 +26,7 @@ if [[ "${PYTHON}" == */* && "${PYTHON}" != /* ]]; then
   PYTHON="${PWD}/${PYTHON}"
 fi
 
-# Table 4 uses one short stream per source and the same RPR rule for every source.
+# Use one pass and the same RPR settings for every source.
 COMMON=(
   --dataset_root "${DATASET_ROOT}"
   --model_root "${MODEL_ROOT}"
