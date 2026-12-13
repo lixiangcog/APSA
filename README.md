@@ -53,8 +53,9 @@ described below.
 
 The task sections below describe the interfaces, input formats and commands.
 Repeating the baseline comparisons also requires the respective baseline
-implementations. End-to-end benchmark reproduction with this release remains
-unverified.
+implementations.
+
+The reported results are from the manuscript. Selected components of this release have been tested using synthetic data.
 
 ## Results
 
