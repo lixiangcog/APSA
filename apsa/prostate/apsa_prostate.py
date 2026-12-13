@@ -1,9 +1,5 @@
-"""
-Shape-Prompt-Learning: The proposed SP-TTA for MRI-Prostate dataset in online steup.
-"""
+"""APSA for continual prostate MRI segmentation using an APSA-compatible PASS checkout."""
 import os
-if "CUDA_VISIBLE_DEVICES" not in os.environ:
-    os.environ["CUDA_VISIBLE_DEVICES"] = '4'
 from utils.init import init_random_and_cudnn, Recorder
 from time import time
 from torch.utils.tensorboard import SummaryWriter
@@ -396,19 +392,23 @@ def load_case_clip_prior(
     domain: str,
     case_id: str,
     kind: str = "clip",
+    require_clip_prior: bool = False,
 ) -> Tuple[torch.Tensor, Optional[int]]:
     """
     Load precomputed CLIP prior map for a case as:
       - torch.Tensor [H, W] in [0, 1]
       - optional slice_idx (int) if present in the npz
 
-    If requested kind is missing and kind is 'ellip', fall back to the corresponding 'clip' prior.
+    The paper protocol loads the patient-specific CLIP map and derives the
+    ellipse online. Other modes retain support for legacy archive names.
     """
     import numpy as np
 
-    fname = f"{case_id}_{kind}.npz"
+    fname = f"{case_id}_clip.npz" if require_clip_prior else f"{case_id}_{kind}.npz"
     path = os.path.join(clip_prior_root, domain, fname)
     if not os.path.exists(path):
+        if require_clip_prior:
+            raise FileNotFoundError(f"Missing offline BiomedCLIP map: {path}")
         # fallback: some runs store as "Segmentation_clip"
         alt = os.path.join(clip_prior_root, domain, f"{case_id}_Segmentation_{kind}.npz")
         if os.path.exists(alt):
@@ -429,18 +429,23 @@ def load_case_clip_prior(
             else:
                 raise FileNotFoundError(f"Missing CLIP prior: {path}")
 
-    z = np.load(path)
-    if "soft_map" not in z:
-        raise ValueError(f"Bad prior file (missing soft_map): {path}, keys={list(z.keys())}")
-    m = z["soft_map"].astype(np.float32)
-    m = np.clip(m, 0.0, 1.0)
-    slice_idx = None
-    if "slice_idx" in z:
-        try:
-            slice_idx = int(z["slice_idx"].item())
-        except Exception:
-            slice_idx = None
-    return torch.from_numpy(m), slice_idx
+    with np.load(path, allow_pickle=False) as z:
+        if "soft_map" not in z:
+            raise ValueError(f"Bad prior file (missing soft_map): {path}, keys={list(z.keys())}")
+        m = z["soft_map"].astype(np.float32)
+        if require_clip_prior:
+            if m.ndim != 2 or not np.isfinite(m).all() or np.any((m < 0) | (m > 1)):
+                raise ValueError(f"Expected a finite 2D soft_map in [0, 1]: {path}")
+            if "slice_idx" not in z or not np.issubdtype(z["slice_idx"].dtype, np.integer):
+                raise ValueError(f"Expected an integer slice_idx: {path}")
+        slice_idx = None
+        if "slice_idx" in z:
+            try:
+                slice_idx = int(z["slice_idx"].item())
+            except (ValueError, TypeError, OverflowError):
+                if require_clip_prior:
+                    raise ValueError(f"Expected a single integer slice_idx: {path}")
+    return torch.from_numpy(np.clip(m, 0.0, 1.0)), slice_idx
 
 
 def clip_alignment_score_sigmoid(logits: torch.Tensor, weight_hw: torch.Tensor) -> torch.Tensor:
@@ -1291,6 +1296,8 @@ class Outer_Adapter(BaseAdapter):
                     clip_weight_case = _normalize01_torch(clip_weight_case)
                     clip_weight_case_raw = clip_weight_case.detach()
                 except Exception as e:
+                    if getattr(self.args, "require_clip_prior", False):
+                        raise RuntimeError("Failed to align the offline BiomedCLIP map") from e
                     self.logger.info(f"[WARN] offline CLIP prior broadcast failed: {e}")
                     clip_weight_case = None
 
@@ -2025,6 +2032,7 @@ class Outer_Adapter(BaseAdapter):
                 clip_prior_hw = None
                 clip_prior_slice_idx = None
                 if getattr(self.args, "clip_guided", False):
+                    required = getattr(self.args, "require_clip_prior", False)
                     try:
                         if not getattr(self.args, "clip_otf", False):
                             clip_prior_hw, clip_prior_slice_idx = load_case_clip_prior(
@@ -2032,9 +2040,21 @@ class Outer_Adapter(BaseAdapter):
                                 domain=self.args.domain,
                                 case_id=case_name[0],
                                 kind=getattr(self.args, "clip_prior_kind", "clip"),
+                                require_clip_prior=required,
                             )
+                            if required and clip_prior_hw.shape != data.shape[-2:]:
+                                raise ValueError(
+                                    f"Expected a YX map matching {tuple(data.shape[-2:])}, "
+                                    f"got {tuple(clip_prior_hw.shape)}"
+                                )
+                            if required and not 0 <= clip_prior_slice_idx < data.shape[0]:
+                                raise ValueError(f"slice_idx {clip_prior_slice_idx} outside the current volume")
                             clip_prior_hw = clip_prior_hw.to(self.device)
                     except Exception as e:
+                        if required:
+                            raise RuntimeError(
+                                f"Invalid offline prior for {self.args.domain}/{case_name[0]}: {e}"
+                            ) from e
                         self.logger.info(f"[WARN] clip prior load failed for {case_name[0]}: {e}")
                         clip_prior_hw = None
                         clip_prior_slice_idx = None
@@ -2293,6 +2313,8 @@ if __name__ == '__main__':
     parser.add_argument('--wd_vida', type=float, default=1e-5, help='Weight decay for ViDA params.')
     parser.add_argument('--wd_other', type=float, default=0.0, help='Weight decay for non-ViDA params.')
     parser.add_argument('--clip_guided', action='store_true', help='Enable CLIP-prior guided online updates.')
+    parser.add_argument('--require_clip_prior', action='store_true',
+                        help='Require a valid <domain>/<case>_clip.npz map and slice index for every case.')
     parser.add_argument('--clip_prior_root', type=str, default='data/MRI_prostate/clip_priors', help='Root folder of CLIP priors.')
     parser.add_argument(
         '--clip_prior_kind',
@@ -2539,6 +2561,8 @@ if __name__ == '__main__':
     parser.add_argument('--ts_early_stop_tol', type=float, default=0.0, help='Tolerance for early-stop (loss increase).')
 
     args = parser.parse_args()
+    if args.require_clip_prior and (not args.clip_guided or args.clip_otf):
+        parser.error('--require_clip_prior requires --clip_guided and offline maps (omit --clip_otf)')
     cli_tag = args.tag
     from scripts.tta_configs import (
         Prostate_RUNMC2BMC_config,

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""APSA-style safety wrapper on top of the A3-TTA MMS protocol.
+"""APSA for M&Ms cardiac MRI, using the A3-TTA data and model interfaces.
 
-This runner keeps the original A3-TTA implementation untouched. A3 produces an
-online adapted branch; the wrapper computes cardiac reliability cues without
-target labels, optionally rolls A3 back, and chooses source/adapted/fused output.
+The paper configuration adapts BN affine parameters, selects the current mask
+with MRE and independently decides whether to retain the update for the next batch.
 """
 
 from __future__ import annotations
@@ -5053,7 +5052,7 @@ def evaluate_domain(
         rpr_evidence: Dict[str, object] = {"features": {}}
         rpr_decision: Dict[str, object] = {
             "risky": bool(risky),
-            "decision_source": "legacy_source_relative",
+            "decision_source": "source_relative",
             "decision_score": None,
             "vote_count": 0,
             "vote_reasons": [],
@@ -5821,13 +5820,13 @@ def evaluate_domain(
             ]
         )
 
-    dice_np = np.asarray(dice_all, dtype=np.float32)
-    assd_np = np.asarray(assd_all, dtype=np.float32)
+    dice_np = np.asarray(dice_all, dtype=np.float64)
+    assd_np = np.asarray(assd_all, dtype=np.float64)
     hd95_np = np.asarray(hd95_all, dtype=np.float32)
     if dice_np.size == 0:
         raise RuntimeError(f"No cases were evaluated for domain {domain_label}")
-    dice_mean, dice_std = dice_np.mean(axis=0), dice_np.std(axis=0)
-    assd_mean, assd_std = assd_np.mean(axis=0), assd_np.std(axis=0)
+    dice_mean, dice_std = slice_statistics(dice_np)
+    assd_mean, assd_std = slice_statistics(assd_np)
     hd95_mean = np.asarray([nanmean_or_nan(hd95_np[:, i]) for i in range(hd95_np.shape[1])], dtype=np.float32)
     hd95_std = np.asarray(
         [float(np.std(hd95_np[np.isfinite(hd95_np[:, i]), i])) if np.isfinite(hd95_np[:, i]).any() else float("nan") for i in range(hd95_np.shape[1])],
@@ -5835,10 +5834,10 @@ def evaluate_domain(
     )
     hd95_valid = np.isfinite(hd95_np).sum(axis=0).astype(np.int64)
 
-    dice_rows.append(["mean"] + list(dice_mean) + [float(dice_mean.mean())])
-    dice_rows.append(["std"] + list(dice_std) + [float(dice_std.mean())])
-    assd_rows.append(["mean"] + list(assd_mean) + [float(assd_mean.mean())])
-    assd_rows.append(["std"] + list(assd_std) + [float(assd_std.mean())])
+    dice_rows.append(["mean", *dice_mean])
+    dice_rows.append(["std", *dice_std])
+    assd_rows.append(["mean", *assd_mean])
+    assd_rows.append(["std", *assd_std])
     hd95_rows.append(["mean"] + list(hd95_mean) + [nanmean_or_nan(hd95_mean)])
     hd95_rows.append(["std"] + list(hd95_std) + [nanmean_or_nan(hd95_std)])
     hd95_rows.append(["valid_count"] + list(hd95_valid) + [int(hd95_valid.sum())])
@@ -6039,6 +6038,8 @@ def evaluate_domain(
 
     return {
         "domain": domain_label,
+        "dice_slices": dice_np,
+        "assd_slices": assd_np,
         "dice_mean": dice_mean,
         "dice_std": dice_std,
         "assd_mean": assd_mean,
@@ -6059,6 +6060,12 @@ def evaluate_domain(
         "total_batches": total_batches,
         "total_cases": seen,
     }
+
+
+def slice_statistics(scores: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Tables 1–2: LV, MYO, RV and their within-slice mean, with population SDs."""
+    values = np.column_stack((scores, scores.mean(axis=1)))
+    return values.mean(axis=0), values.std(axis=0)
 
 
 def write_summary(results: List[Dict[str, object]], save_dir: Path) -> None:
@@ -6089,8 +6096,8 @@ def write_summary(results: List[Dict[str, object]], save_dir: Path) -> None:
             row.append(_format_pm(float(item["assd_mean"][i]), float(item["assd_std"][i])))
             row.append(_format_pm(float(item["hd95_mean"][i]), float(item["hd95_std"][i])))
             row.append(int(item["hd95_valid"][i]))
-        row.append(_format_pm(float(np.mean(item["dice_mean"])), float(np.mean(item["dice_std"]))))
-        row.append(_format_pm(float(np.mean(item["assd_mean"])), float(np.mean(item["assd_std"]))))
+        row.append(_format_pm(item["dice_mean"][-1], item["dice_std"][-1]))
+        row.append(_format_pm(item["assd_mean"][-1], item["assd_std"][-1]))
         row.append(_format_pm(nanmean_or_nan(item["hd95_mean"]), nanmean_or_nan(item["hd95_std"])))
         row.extend([
             item["selected_source"],
@@ -6106,10 +6113,9 @@ def write_summary(results: List[Dict[str, object]], save_dir: Path) -> None:
         ])
         rows.append(row)
 
-    mean_dice = np.mean([x["dice_mean"] for x in results], axis=0)
-    std_dice = np.mean([x["dice_std"] for x in results], axis=0)
-    mean_assd = np.mean([x["assd_mean"] for x in results], axis=0)
-    std_assd = np.mean([x["assd_std"] for x in results], axis=0)
+    # The target domains have different slice counts. Pool slices before aggregation.
+    mean_dice, std_dice = slice_statistics(np.concatenate([x["dice_slices"] for x in results]))
+    mean_assd, std_assd = slice_statistics(np.concatenate([x["assd_slices"] for x in results]))
     all_hd95_mean = np.asarray([x["hd95_mean"] for x in results], dtype=np.float64)
     all_hd95_std = np.asarray([x["hd95_std"] for x in results], dtype=np.float64)
     mean_hd95 = np.asarray([nanmean_or_nan(all_hd95_mean[:, i]) for i in range(len(CLASS_NAMES))])
@@ -6121,8 +6127,8 @@ def write_summary(results: List[Dict[str, object]], save_dir: Path) -> None:
         avg.append(_format_pm(float(mean_assd[i]), float(std_assd[i])))
         avg.append(_format_pm(float(mean_hd95[i]), float(std_hd95[i])))
         avg.append(int(valid_hd95[i]))
-    avg.append(_format_pm(float(np.mean(mean_dice)), float(np.mean(std_dice))))
-    avg.append(_format_pm(float(np.mean(mean_assd)), float(np.mean(std_assd))))
+    avg.append(_format_pm(mean_dice[-1], std_dice[-1]))
+    avg.append(_format_pm(mean_assd[-1], std_assd[-1]))
     avg.append(_format_pm(nanmean_or_nan(mean_hd95), nanmean_or_nan(std_hd95)))
     for key in [
         "selected_source",
@@ -6147,7 +6153,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--cfg", default="cfgs/mms/a3-tta-mms2d.yaml")
     parser.add_argument("--adapter", choices=ADAPTER_NAMES, default="a3-full")
     parser.add_argument(
-        "--use-apssa",
+        "--use-apsa", "--use-apssa", dest="use_apssa",
         type=int,
         choices=(0, 1),
         default=1,
@@ -7667,7 +7673,7 @@ def main() -> None:
             )
         )
     write_summary(results, save_dir)
-    print(f"[APSA-A3] wrote results to {save_dir.resolve()}")
+    print(f"[APSA cardiac] wrote results to {save_dir.resolve()}")
 
 
 if __name__ == "__main__":

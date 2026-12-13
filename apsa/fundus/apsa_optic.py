@@ -210,12 +210,12 @@ def _prefix_metrics(metrics: Dict[str, float], prefix: str) -> Dict[str, float]:
 
 
 def _build_target_csvs_mode(targets: List[str], mode: str) -> List[str]:
-    mode = (mode or "train_test").lower().strip()
-    if mode not in ("train_test", "test"):
-        mode = "train_test"
+    mode = (mode or "test").lower().strip()
     if mode == "train_test":
         return _build_target_csvs(targets)
-    # test-only
+    if mode != "test":
+        raise ValueError(f"Unknown target split: {mode}")
+    # REFUGE_Valid.csv already combines the validation and test cohorts.
     out: List[str] = []
     for t in targets:
         if t != "REFUGE_Valid":
@@ -297,7 +297,7 @@ def _weighted_mean(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return (x * w).sum() / (w.sum() + 1e-6)
 
 
-def _roi_weight_from_prior(prior01_hw: torch.Tensor, w_min: float = 0.20, gamma: float = 1.0) -> torch.Tensor:
+def _roi_weight_from_prior(prior01_hw: torch.Tensor, w_min: float = 0.05, gamma: float = 1.0) -> torch.Tensor:
     """Map a (H,W) prior in [0,1] to a soft ROI weight map in [w_min,1]."""
     p = torch.clamp(prior01_hw, 0.0, 1.0).to(dtype=torch.float32)
     g = float(max(0.3, min(4.0, gamma)))
@@ -1189,9 +1189,8 @@ class RATTA_OPTIC:
         log_path = os.path.join(log_root, time_now + ".log")
         sys.stdout = Logger(log_path, sys.stdout)
 
-        # Protocol: default matches vptta.py (Table 1): use both train+test csvs per domain.
-        # For quick experimentation, allow evaluating on test-only csvs.
-        target_test_csv = _build_target_csvs_mode(config.Target_Dataset, getattr(config, "eval_split", "train_test"))
+        # Table 4 processes the four target domains in order, once per source.
+        target_test_csv = _build_target_csvs_mode(config.Target_Dataset, getattr(config, "eval_split", "test"))
         ts_img_list, ts_label_list = convert_labeled_list(config.dataset_root, target_test_csv)
         target_test_dataset = OPTIC_dataset(config.dataset_root, ts_img_list, ts_label_list, config.image_size, img_normalize=True)
         self.target_test_loader = DataLoader(
@@ -1251,7 +1250,7 @@ class RATTA_OPTIC:
         self.hybrid_w_clip = float(getattr(config, "hybrid_w_clip", 0.30))
         self.refine_prior_from_pred = bool(getattr(config, "refine_prior_from_pred", False))
         self.refine_prior_min_conf = float(getattr(config, "refine_prior_min_conf", 0.30))
-        self.roi_w_min = float(getattr(config, "roi_w_min", 0.20))
+        self.roi_w_min = float(getattr(config, "roi_w_min", 0.05))
         self.roi_w_gamma = float(getattr(config, "roi_w_gamma", 1.0))
         self.prior_use_roi_weight = bool(int(getattr(config, "prior_use_roi_weight", 1)))
         self.geom_sigma_scale = float(getattr(config, "geom_sigma_scale", 0.55))
@@ -1275,9 +1274,9 @@ class RATTA_OPTIC:
         self.cup_ratio_target = float(getattr(config, "cup_ratio_target", 0.18))
         self.cup_prior_sigma_scale = float(getattr(config, "cup_prior_sigma_scale", 0.60))
         self.postprocess_cc = bool(getattr(config, "postprocess_cc", False))
-        self.pp_disc_thr = float(getattr(config, "pp_disc_thr", 0.50))
+        self.pp_disc_thr = float(getattr(config, "pp_disc_thr", 0.45))
         self.pp_disc_target_ratio = float(getattr(config, "pp_disc_target_ratio", 0.08))
-        self.pp_cup_thr = float(getattr(config, "pp_cup_thr", 0.35))
+        self.pp_cup_thr = float(getattr(config, "pp_cup_thr", 0.0))
         self.pp_cup_target_ratio = float(getattr(config, "pp_cup_target_ratio", 0.18))
         self.pp_disc_cc_mode = str(getattr(config, "pp_disc_cc_mode", "largest"))
         self.pp_cup_cc_mode = str(getattr(config, "pp_cup_cc_mode", "largest"))
@@ -1563,10 +1562,11 @@ class RATTA_OPTIC:
                     1, 1, prior.shape[0], prior.shape[1]
                 )
 
-            # Weak prior. BCE is kept for backward-compatible experiments; the
-            # barrier mode is the safer APSA-OD/OC prior because it only penalizes
-            # mass far outside the anatomical ROI and does not impose a Gaussian shape.
-            if self.prior_loss_mode == "barrier":
+            # Eq. (6) uses the OD prior only to weight the containment loss.
+            # Direct localization terms are optional for other configurations.
+            if self.w_prior == 0:
+                prior_loss = 0.0
+            elif self.prior_loss_mode == "barrier":
                 prior_loss = _mass_outside_prior_ratio(
                     disc,
                     prior,
@@ -1724,7 +1724,6 @@ class RATTA_OPTIC:
                 fov_u8 = _estimate_fov_mask_from_x01(x.detach())
             except Exception:
                 fov_u8 = None
-            cup_ratio_override: Optional[float] = None
             if self.use_geom_prior or self.use_adaptive_od_prior:
                 geom, conf, fov_u8_geom = _estimate_disc_geom_center_radius(x.detach())
                 if fov_u8 is None:
@@ -1758,11 +1757,6 @@ class RATTA_OPTIC:
                     if self.use_hybrid_prior:
                         prior_candidates.append((prior.detach().cpu(), float(conf), self.hybrid_w_geom))
                         prior_conf_votes.append((float(conf), self.hybrid_w_geom))
-                    # Calibrate cup size from a weak edge-ring cue (only if confident enough).
-                    r_cup, ring_rel = _estimate_cup_radius_by_ring(x.detach(), fov_u8=fov_u8_geom, disc_geom=geom)
-                    if r_cup is not None and float(r_px) > 1.0 and float(ring_rel) >= 0.20:
-                        rr = float(max(0.10, min(0.80, float(r_cup) / float(r_px))))
-                        cup_ratio_override = float(max(0.06, min(0.40, rr * rr)))
             if self.clip is not None:
                 img_key = str(name[0])
                 try:
@@ -2028,7 +2022,7 @@ class RATTA_OPTIC:
                     seg_output,
                     disc_thr=self.pp_disc_thr,
                     cup_thr=self.pp_cup_thr,
-                    cup_target_ratio=float(cup_ratio_target_img) if cup_ratio_target_img is not None else (float(cup_ratio_override) if cup_ratio_override is not None else self.pp_cup_target_ratio),
+                    cup_target_ratio=cup_ratio_target_img if cup_ratio_target_img is not None else self.pp_cup_target_ratio,
                     disc_target_ratio=float(self.pp_disc_target_ratio),
                     disc_cc_mode=self.pp_disc_cc_mode,
                     cup_cc_mode=self.pp_cup_cc_mode,
@@ -2140,7 +2134,7 @@ if __name__ == "__main__":
         default="",
         help="Optional comma-separated target domains for visualization/debug, e.g. REFUGE. Default: all except source.",
     )
-    parser.add_argument("--eval_split", type=str, default="train_test", choices=["train_test", "test"], help="Which csv split(s) to evaluate on per domain.")
+    parser.add_argument("--eval_split", type=str, default="test", choices=["train_test", "test"], help="Table 4 uses test lists and REFUGE_Valid.csv (REF-E800).")
     parser.add_argument("--num_workers", type=int, default=8)
     parser.add_argument("--image_size", type=int, default=512)
 
@@ -2164,7 +2158,7 @@ if __name__ == "__main__":
         "--rounds",
         type=int,
         default=1,
-        help="Long-term CTTA rounds (repeat the target stream without reset). Table-4 style uses 3.",
+        help="Number of passes without reset. Table 4 uses one pass.",
     )
 
     # Memory / prompt / BN warm-up
@@ -2175,6 +2169,7 @@ if __name__ == "__main__":
 
     # Gate/rollback + prior
     parser.add_argument("--enable_gate", action="store_true")
+    parser.add_argument("--no-enable_gate", dest="enable_gate", action="store_false")
     parser.add_argument("--disable_restore", action="store_true", help="Compute gate risk but do not restore snapshots on unsafe updates (w/o RPR ablation).")
     parser.add_argument("--gate_margin", type=float, default=0.02, help="Allow small worse score before rejecting post-update.")
     parser.add_argument("--gate_min_improve", type=float, default=0.00, help="Require post to improve by this amount to accept.")
@@ -2182,6 +2177,7 @@ if __name__ == "__main__":
     parser.add_argument("--use_geom_prior", action="store_true", help="Use a geometric (intensity-based) disc localization prior.")
     parser.add_argument("--geom_min_conf", type=float, default=0.15, help="Minimum confidence to accept geometric prior.")
     parser.add_argument("--use_adaptive_od_prior", action="store_true", help="Use adaptive coarse OD ROI prior from geometry + pre-update prediction.")
+    parser.add_argument("--no-use_adaptive_od_prior", dest="use_adaptive_od_prior", action="store_false")
     parser.add_argument("--od_roi_scale", type=float, default=2.50, help="Coarse ROI support radius as a multiple of estimated OD radius.")
     parser.add_argument("--od_prior_min_sigma", type=float, default=0.035, help="Minimum Gaussian sigma for adaptive OD ROI prior.")
     parser.add_argument("--od_prior_max_sigma", type=float, default=0.36, help="Maximum Gaussian sigma for adaptive OD ROI prior.")
@@ -2211,13 +2207,13 @@ if __name__ == "__main__":
         default=1,
         help="Use the disc prior to weight losses (ROI-weighted). 1=on (default), 0=off.",
     )
-    parser.add_argument("--roi_w_min", type=float, default=0.20, help="Minimum weight outside ROI when prior_use_roi_weight.")
+    parser.add_argument("--roi_w_min", type=float, default=0.05, help="Minimum weight outside ROI when prior_use_roi_weight.")
     parser.add_argument("--roi_w_gamma", type=float, default=1.0, help="Gamma on prior before mapping to weights.")
     parser.add_argument("--geom_sigma_scale", type=float, default=0.55, help="Sigma floor = max(prior_sigma, geom_sigma_scale * r_disc_norm).")
 
     # Loss weights
     parser.add_argument("--w_bn", type=float, default=1.0)
-    parser.add_argument("--w_prior", type=float, default=0.03)
+    parser.add_argument("--w_prior", type=float, default=0.0)
     parser.add_argument(
         "--prior_loss_mode",
         type=str,
@@ -2232,19 +2228,20 @@ if __name__ == "__main__":
     parser.add_argument("--prior_conf_power", type=float, default=1.0, help="Nonlinear power for q_t -> loss scale.")
     parser.add_argument("--w_cup_prior", type=float, default=0.0, help="Weak cup prior weight (derived from disc prior).")
     parser.add_argument("--cup_prior_sigma_scale", type=float, default=0.60, help="Cup prior sigma = prior_sigma * scale.")
-    parser.add_argument("--w_inside", type=float, default=0.20)
+    parser.add_argument("--w_inside", type=float, default=0.25)
     parser.add_argument("--w_entropy", type=float, default=0.00)
     parser.add_argument("--w_clip", type=float, default=0.0, help="Tiny CLIP-guided loss weight (default off).")
     parser.add_argument("--w_consistency", type=float, default=0.0, help="EMA teacher consistency weight (default off).")
     parser.add_argument("--postprocess_cc", action="store_true", help="Postprocess output: largest CC + cup-in-disc constraint.")
-    parser.add_argument("--pp_disc_thr", type=float, default=0.50, help="Postprocess threshold for disc.")
+    parser.add_argument("--no-postprocess_cc", dest="postprocess_cc", action="store_false")
+    parser.add_argument("--pp_disc_thr", type=float, default=0.45, help="Postprocess threshold for disc.")
     parser.add_argument(
         "--pp_disc_target_ratio",
         type=float,
         default=0.08,
         help="Adaptive disc area ratio if pp_disc_thr<=0 (fraction of valid FOV pixels).",
     )
-    parser.add_argument("--pp_cup_thr", type=float, default=0.35, help="Postprocess threshold for cup.")
+    parser.add_argument("--pp_cup_thr", type=float, default=0.0, help="Postprocess cup threshold. Use 0 for the adaptive in-disc quantile.")
     parser.add_argument("--pp_cup_target_ratio", type=float, default=0.18, help="Adaptive cup area ratio if pp_cup_thr<=0.")
     parser.add_argument("--w_cup_ratio", type=float, default=0.0, help="Soft cup-size (cup/disc ratio) regularizer weight.")
     parser.add_argument("--cup_ratio_target", type=float, default=0.18, help="Default cup/disc area ratio target for w_cup_ratio.")
@@ -2296,6 +2293,7 @@ if __name__ == "__main__":
 
     # Prompt EMA
     parser.add_argument("--use_prompt_ema", action="store_true")
+    parser.add_argument("--no-use_prompt_ema", dest="use_prompt_ema", action="store_false")
     parser.add_argument("--ema_m", type=float, default=0.90)
 
     # Paths
@@ -2311,7 +2309,13 @@ if __name__ == "__main__":
     # Device
     parser.add_argument("--device", type=str, default="cuda:0")
 
+    parser.set_defaults(enable_gate=True, postprocess_cc=True, use_prompt_ema=True, use_adaptive_od_prior=None)
     config = parser.parse_args()
+    if config.use_adaptive_od_prior is None:
+        # Keep explicit alternative priors available for controlled comparisons.
+        config.use_adaptive_od_prior = not (
+            config.use_geom_prior or config.use_hybrid_prior or config.refine_prior_from_pred or config.use_clip_prior
+        )
     if str(config.Target_Domains).strip():
         config.Target_Dataset = [x.strip() for x in str(config.Target_Domains).split(",") if x.strip()]
     else:

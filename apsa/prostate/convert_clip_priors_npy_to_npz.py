@@ -1,14 +1,7 @@
-"""
-convert_clip_priors_npy_to_npz.py
+"""Convert trusted legacy *_clip.npy dictionaries to non-pickled NPZ arrays.
 
-Why:
-  Some CLIP priors in this repo are stored as pickled dicts via `np.save(..., dict)`.
-  If those files were created with a newer NumPy, older environments (e.g. NumPy 1.19 in `pass`)
-  may fail to unpickle them (e.g. `No module named 'numpy._core'`).
-
-What:
-  Convert `*_clip.npy` (pickled dict) -> `*_clip.npz` (non-pickled arrays),
-  so they are loadable across NumPy versions.
+The current generator already writes NPZ. Conversion only changes the file
+format. Regenerate maps if their orientation or spatial configuration differs.
 """
 
 import argparse

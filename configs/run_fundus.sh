@@ -16,41 +16,51 @@ for path in "${BASE_ROOT}" "${DATASET_ROOT}" "${MODEL_ROOT}" "${RUNNER}"; do
   [[ -e "${path}" ]] || { echo "Missing required path: ${path}" >&2; exit 2; }
 done
 
+# Resolve caller-relative paths before switching to the OPTIC checkout.
+BASE_ROOT="$(cd "${BASE_ROOT}" && pwd)"
+DATASET_ROOT="$(cd "${DATASET_ROOT}" && pwd)"
+MODEL_ROOT="$(cd "${MODEL_ROOT}" && pwd)"
+mkdir -p "${OUTPUT_ROOT}"
+OUTPUT_ROOT="$(cd "${OUTPUT_ROOT}" && pwd)"
+if [[ "${PYTHON}" == */* && "${PYTHON}" != /* ]]; then
+  PYTHON="${PWD}/${PYTHON}"
+fi
+
+# Table 4 uses one short stream per source and the same RPR rule for every source.
 COMMON=(
   --dataset_root "${DATASET_ROOT}"
   --model_root "${MODEL_ROOT}"
   --device cuda:0
-  --eval_split train_test
+  --eval_split test
   --image_size 512
   --batch_size 1
   --iters 1
-  --rounds 3
+  --rounds 1
   --num_workers 0
   --enable_gate
+  --gate_margin 0.02
+  --gate_min_improve 0.00
   --use_prompt_ema
+  --ema_m 0.90
   --postprocess_cc
-  --w_prior 0.03
-  --w_cup_prior 0.01
+  --use_adaptive_od_prior
+  --w_prior 0.0
+  --w_cup_prior 0.0
   --w_inside 0.25
   --w_clip 0.0
   --prior_sigma 0.22
   --prior_use_roi_weight 1
-  --roi_w_min 0.2
+  --roi_w_min 0.05
   --roi_w_gamma 1.0
-  --geom_sigma_scale 0.55
   --pp_disc_thr 0.45
-  --pp_disc_target_ratio 0.08
   --pp_cup_thr 0.0
   --pp_cup_target_ratio 0.18
   --pp_disc_cc_mode largest
   --pp_cup_cc_mode largest
-  --cup_prior_sigma_scale 0.55
 )
 
 run_source() {
   local source="$1"
-  local gate_margin="$2"
-  local gate_min_improve="$3"
   local outdir="${OUTPUT_ROOT}/${source}"
   [[ ! -e "${outdir}" ]] || { echo "Refusing to overwrite ${outdir}" >&2; return 2; }
   mkdir -p "${outdir}"
@@ -62,17 +72,14 @@ run_source() {
       "${PYTHON}" -u "${RUNNER}" \
       --Source_Dataset "${source}" \
       --path_save_log "${outdir}" \
-      --gate_margin "${gate_margin}" \
-      --gate_min_improve "${gate_min_improve}" \
       "${COMMON[@]}"
   )
 }
 
-mkdir -p "${OUTPUT_ROOT}"
-for source in ${SOURCES}; do
+read -r -a source_list <<< "${SOURCES}"
+for source in "${source_list[@]}"; do
   case "${source}" in
-    RIM_ONE_r3|ORIGA|Drishti_GS) run_source "${source}" 0.00 0.01 ;;
-    REFUGE|REFUGE_Valid) run_source "${source}" 0.02 0.00 ;;
+    RIM_ONE_r3|REFUGE|ORIGA|REFUGE_Valid|Drishti_GS) run_source "${source}" ;;
     *) echo "Unknown source domain: ${source}" >&2; exit 2 ;;
   esac
 done

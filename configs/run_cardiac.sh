@@ -14,27 +14,22 @@ OUTPUT_ROOT="${OUTPUT_ROOT:-${REPO_ROOT}/outputs/cardiac}"
 SURFACE_ASSD_PROTOCOL="${SURFACE_ASSD_PROTOCOL:-sictta_capped}"
 SELECTED_INTERVAL=3
 
-for path in "${BASE_ROOT}" "${CHECKPOINT}" "${RUNNER}" "${CFG}" "${CALIBRATOR}" "${POLICY}"; do
+for path in "$BASE_ROOT" "$CHECKPOINT" "$RUNNER" "$CFG"; do
   [[ -e "${path}" ]] || { echo "Missing required path: ${path}" >&2; exit 2; }
 done
 
-"${PYTHON}" - "${POLICY}" "${SELECTED_INTERVAL}" <<'PY'
-import json
-import sys
-from pathlib import Path
-
-policy = json.loads(Path(sys.argv[1]).read_text())
-expected = int(sys.argv[2])
-if policy.get("target_labels_used") is not False:
-    raise SystemExit("RPR policy selection must be target-label free")
-if int(policy.get("selected_interval", -1)) != expected:
-    raise SystemExit("Frozen Source-A checkpoint interval mismatch")
-PY
+# Interpret relative paths from the calling directory, before entering A3-TTA.
+BASE_ROOT="$(cd "$BASE_ROOT" && pwd)"
+[[ "$CHECKPOINT" == /* ]] || CHECKPOINT="$PWD/$CHECKPOINT"
+[[ "$OUTPUT_ROOT" == /* ]] || OUTPUT_ROOT="$PWD/$OUTPUT_ROOT"
+if [[ "$PYTHON" == */* && "$PYTHON" != /* ]]; then
+  PYTHON="$PWD/$PYTHON"
+fi
 
 COMMON=(
   --cfg "${CFG}"
   --adapter tent
-  --use-apssa 1
+  --use-apsa 1
   --batch_size 10
   --num_workers 8
   --seed 100
@@ -78,8 +73,6 @@ COMMON=(
   --prior_bce_lambda 0.028
   --prior_ts_lambda 0.035
   --prior_source_consistency_lambda 0.02
-  --preupdate_rpr
-  --rpr_calibrator "${CALIBRATOR}"
   --risk_aware_reversion
 )
 
@@ -87,19 +80,40 @@ run_variant() {
   local gpu="$1"
   local order="$2"
   local policy_name="$3"
-  local interval
-  local domains=()
+  local domains=() rpr_args=()
   local index
 
-  [[ "${order}" =~ ^[BCD]{3}$ ]] || { echo "ORDER must contain three B/C/D letters" >&2; return 2; }
-  for ((index=0; index<${#order}; index++)); do
+  if [[ ! "$order" =~ ^[BCD]{3}$ || "$order" != *B* || "$order" != *C* || "$order" != *D* ]]; then
+    echo "ORDER must be a permutation of BCD" >&2
+    return 2
+  fi
+  for ((index=0; index<3; index++)); do
     domains+=("${order:index:1}")
   done
 
-  case "${policy_name}" in
-    current) interval=1 ;;
-    plus) interval="${SELECTED_INTERVAL}" ;;
-    *) echo "POLICY must be current or plus" >&2; return 2 ;;
+  case "$policy_name" in
+    paper)
+      # Section 3.4 compares the persistent one-step prediction with the frozen source.
+      rpr_args=(--entropy_margin 0.02 --drift_threshold 0.18 --geometry_margin 0.45)
+      ;;
+    current|plus)
+      # Keep the earlier calibrated pre-update policies as explicit alternatives.
+      local interval=1
+      if [[ "$policy_name" == plus ]]; then
+        "$PYTHON" - "$POLICY" "$SELECTED_INTERVAL" <<'CHECK'
+import json
+import sys
+from pathlib import Path
+
+policy = json.loads(Path(sys.argv[1]).read_text())
+if policy.get("target_labels_used") is not False or policy.get("selected_interval") != int(sys.argv[2]):
+    raise SystemExit("Unexpected source calibration policy")
+CHECK
+        interval="$SELECTED_INTERVAL"
+      fi
+      rpr_args=(--preupdate_rpr --rpr_calibrator "$CALIBRATOR" --rpr_checkpoint_interval "$interval")
+      ;;
+    *) echo "POLICY must be paper, current or plus" >&2; return 2 ;;
   esac
 
   local save_dir="${OUTPUT_ROOT}/${order}_${policy_name}"
@@ -111,15 +125,15 @@ run_variant() {
       PYTHONPATH="${BASE_ROOT}:${PYTHONPATH:-}" \
       "${PYTHON}" -u "${RUNNER}" "${COMMON[@]}" \
       --domains "${domains[@]}" \
-      --rpr_checkpoint_interval "${interval}" \
+      "${rpr_args[@]}" \
       --save_dir "${save_dir}" \
       MODEL.CKPT_DIR "${CHECKPOINT}"
   )
 }
 
 if [[ "${1:-}" == "--run" ]]; then
-  run_variant "${2:?GPU is required}" "${3:?ORDER is required}" "${4:?POLICY is required}"
+  run_variant "${2:?GPU is required}" "${3:?ORDER is required}" "${4:-paper}"
 else
-  echo "Usage: BASE_ROOT=... CHECKPOINT=... bash $0 --run GPU ORDER POLICY" >&2
+  echo "Usage: BASE_ROOT=... CHECKPOINT=... bash $0 --run GPU ORDER [paper|current|plus]" >&2
   exit 2
 fi
